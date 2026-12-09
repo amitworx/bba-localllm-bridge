@@ -44,7 +44,8 @@
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "lint": "eslint src --ext .ts",
-    "check": "npm run compile && npm run lint",
+    "check": "npm run compile && npm run lint && npm test",
+    "test": "npm run compile && node --test \"out/test/**/*.test.js\"",
     "package": "vsce package"
   },
   "activationEvents": [

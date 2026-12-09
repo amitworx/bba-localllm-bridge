@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { NeutralMessage, NeutralPart, OllamaMessage, toOllamaMessages, toOpenAiMessages } from './protocol/messages';
 
 const PROVIDER_ID = 'bba-local-llm-bridge';
 const CONFIG_SECTION = 'bbaLocalLlmBridge';
@@ -82,22 +83,6 @@ interface LmStudioModelsResponse {
     created?: string | number;
     capabilities?: string[];
   }>;
-}
-
-interface ProviderChatMessage {
-  role: string;
-  content?: string;
-  tool_calls?: ProviderToolCall[];
-  tool_name?: string;
-}
-
-interface ProviderToolCall {
-  id?: string;
-  type: 'function';
-  function: {
-    name: string;
-    arguments: object | string;
-  };
 }
 
 interface OpenAiToolDelta {
@@ -441,7 +426,7 @@ async function streamOllamaChat(
   progress: vscode.Progress<vscode.LanguageModelResponsePart>,
   token: vscode.CancellationToken
 ): Promise<void> {
-  const backendMessages = convertMessages(messages);
+  const backendMessages = toOllamaMessages(toNeutralMessages(messages));
   const requestUsesTools = tools.length > 0;
   let response: Response;
   try {
@@ -515,7 +500,7 @@ async function streamLmStudioChat(
   token: vscode.CancellationToken
 ): Promise<void> {
   const requestUsesTools = tools.length > 0;
-  const backendMessages = convertMessages(messages);
+  const backendMessages = toOpenAiMessages(toNeutralMessages(messages));
   let response: Response;
   try {
     response = await fetchWithTimeout(`${backend.baseUrl}/v1/chat/completions`, {
@@ -619,70 +604,45 @@ async function streamLmStudioChat(
   });
 }
 
-function convertMessages(
+function toNeutralMessages(
   messages: readonly vscode.LanguageModelChatRequestMessage[]
-): ProviderChatMessage[] {
-  const converted: ProviderChatMessage[] = [];
-  const toolNames = new Map<string, string>();
-
-  for (const message of messages) {
-    const role = convertRole(message.role);
-    const textParts: string[] = [];
-    const toolCalls: vscode.LanguageModelToolCallPart[] = [];
-    const toolResults: vscode.LanguageModelToolResultPart[] = [];
-
+): NeutralMessage[] {
+  return messages.map((message) => {
+    const parts: NeutralPart[] = [];
     for (const part of message.content) {
       if (part instanceof vscode.LanguageModelTextPart) {
-        textParts.push(part.value);
+        parts.push({ kind: 'text', text: part.value });
       } else if (part instanceof vscode.LanguageModelToolCallPart) {
-        toolCalls.push(part);
-        toolNames.set(part.callId, part.name);
+        parts.push({ kind: 'toolCall', callId: part.callId, name: part.name, input: part.input });
       } else if (part instanceof vscode.LanguageModelToolResultPart) {
-        toolResults.push(part);
+        parts.push({ kind: 'toolResult', callId: part.callId, content: toolResultToText(part.content) });
       }
     }
-
-    if (textParts.length || (!toolCalls.length && !toolResults.length)) {
-      converted.push({
-        role,
-        content: textParts.join('')
-      });
-    }
-
-    if (toolCalls.length) {
-      converted.push({
-        role: 'assistant',
-        tool_calls: toolCalls.map((part) => ({
-          id: part.callId,
-          type: 'function',
-          function: {
-            name: part.name,
-            arguments: part.input
-          }
-        }))
-      });
-    }
-
-    for (const part of toolResults) {
-      converted.push({
-        role: 'tool',
-        tool_name: toolNames.get(part.callId) || 'tool',
-        content: part.content
-          .map((entry) => {
-            if (entry instanceof vscode.LanguageModelTextPart) {
-              return entry.value;
-            }
-            return typeof entry === 'string' ? entry : JSON.stringify(entry);
-          })
-          .join('\n')
-      });
-    }
-  }
-
-  return converted;
+    return { role: convertRole(message.role), parts };
+  });
 }
 
-function convertRole(role: vscode.LanguageModelChatMessageRole): string {
+function toolResultToText(content: readonly unknown[]): string {
+  return content
+    .map((entry) => {
+      if (entry instanceof vscode.LanguageModelTextPart) {
+        return entry.value;
+      }
+      if (typeof entry === 'string') {
+        return entry;
+      }
+      if (entry instanceof vscode.LanguageModelDataPart) {
+        return entry.mimeType.startsWith('text/') || entry.mimeType.includes('json')
+          ? new TextDecoder().decode(entry.data)
+          : `[${entry.mimeType} data omitted]`;
+      }
+      const value = (entry as { value?: unknown } | undefined)?.value;
+      return typeof value === 'string' ? value : JSON.stringify(entry);
+    })
+    .join('\n');
+}
+
+function convertRole(role: vscode.LanguageModelChatMessageRole): NeutralMessage['role'] {
   if (role === vscode.LanguageModelChatMessageRole.Assistant) {
     return 'assistant';
   }
@@ -730,10 +690,10 @@ function convertToolChoice(toolMode: vscode.LanguageModelChatToolMode): 'auto' |
 }
 
 function maybeForceToolModeForOllama(
-  messages: ProviderChatMessage[],
+  messages: OllamaMessage[],
   toolMode: vscode.LanguageModelChatToolMode,
   hasTools: boolean
-): ProviderChatMessage[] {
+): OllamaMessage[] {
   if (!hasTools || toolMode !== vscode.LanguageModelChatToolMode.Required) {
     return messages;
   }

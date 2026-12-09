@@ -6,3 +6,4 @@ tsconfig.json
 *.vsix
 package-lock.json
 images/publisher-logo.png
+out/test/**
