@@ -13,14 +13,15 @@ This extension registers a `LanguageModelChatProvider` named **BBA LocalLLM Brid
 
 ## Current scope
 
-This is a focused bridge for chat models, not a full assistant stack. It currently:
+It currently:
 
-- supports local text chat streaming
-- discovers models automatically
-- supports tool-calling passthrough for tool-capable models
+- streams chat responses, including when tools are enabled
+- supports tool calling for VS Code Agent mode (read files, edit files, run commands, multi-step tool loops)
+- reads tool support and context length from Ollama (`/api/show`) and LM Studio (`/api/v1/models`)
+- sends a proper context window (`num_ctx`) to Ollama so large agent prompts are not truncated
+- converts tool calls that a model writes as text (`<tool_call>` JSON, Qwen3-Coder XML, Mistral `[TOOL_CALLS]`, bare JSON) into real tool calls
 - lets you restrict which models appear with settings
 - uses naive token counting for VS Code budgeting
-- includes a packaging-ready TypeScript extension scaffold
 
 It does not yet:
 
@@ -36,6 +37,7 @@ Important settings:
 
 - `bbaLocalLlmBridge.chatModelVisibility`
 - `bbaLocalLlmBridge.ollama.baseUrl`
+- `bbaLocalLlmBridge.ollama.contextLength` (default 32768)
 - `bbaLocalLlmBridge.ollama.models`
 - `bbaLocalLlmBridge.ollama.toolCallingModels`
 - `bbaLocalLlmBridge.lmStudio.baseUrl`
@@ -55,7 +57,7 @@ Important settings:
 6. Run `BBA LocalLLM Bridge: Refresh Models`.
 7. Open Chat and pick a model from **BBA LocalLLM Bridge**.
 
-`Balanced` is the recommended mode for most users because it helps local chat models appear in Chat while safely retrying normal chat requests without tools if a backend rejects tool-enabled payloads.
+`Balanced` is the recommended mode for most users: it uses the tool support each server reports, and only guesses when the server reports nothing.
 
 ## If Models Appear In Model Manager But Not In Chat
 
@@ -73,40 +75,39 @@ If you still want the most permissive behavior, choose `All Chat Models`.
 
 ## Tool Calling
 
-Tool calling support depends on the model you select.
+VS Code Agent mode runs the tool loop; this extension translates each request and response for Ollama or LM Studio. A model shows up for Agent mode when it advertises tool calling:
 
-- If the selected model supports tool use, VS Code can use it in agent-style flows that require tools.
-- If the selected model does not support tool use well, it may still appear for normal chat but not behave reliably for tool-based tasks.
-- LM Studio can expose tool-use capability metadata for some models.
-- This extension can also be configured to show likely chat models more aggressively in the Chat picker, while retrying normal chat requests without tools if a backend rejects tool payloads.
+- Ollama: from the `tools` capability in `/api/show` (most current Qwen, Llama 3.x, Gemma, Mistral models have it)
+- LM Studio: from `trained_for_tool_use` / `tool_use` in LM Studio's model list
+- or from the allowlists `bbaLocalLlmBridge.ollama.toolCallingModels` / `bbaLocalLlmBridge.lmStudio.toolCallingModels`
 
-If you want strict control, set these allowlists:
-
-- `bbaLocalLlmBridge.ollama.toolCallingModels`
-- `bbaLocalLlmBridge.lmStudio.toolCallingModels`
-
-For easier setup, use:
-
-- `BBA LocalLLM Bridge: Configure Chat Visibility`
+Run `BBA LocalLLM Bridge: Inspect Tool Support` to see what each model reports and its context window.
 
 Visibility modes:
 
-- `balanced`: recommended for most users, shows likely chat models while keeping a safe retry path
-- `strict`: only advertises tool support from metadata or explicit allowlists
-- `all-chat-models`: shows every non-embedding model in Chat
+- `balanced`: use server-reported tool support; assume support when the server reports nothing
+- `strict`: only advertise tool calling when the server reports it or the model is allowlisted
+- `all-chat-models`: advertise tool calling for every non-embedding model
+
+### Context window
+
+Agent mode sends a large system prompt plus dozens of tool definitions (often 15k+ tokens). Ollama's default context is only a few thousand tokens and it silently drops the start of the prompt, so the extension requests `num_ctx` from `bbaLocalLlmBridge.ollama.contextLength` (default 32768, capped at the model's own limit). Lower it if you run out of memory; values below 16384 usually break agent mode.
+
+LM Studio fixes the context length when it loads a model. Load the model with at least 16k–32k context (in LM Studio's model load settings) for Agent mode.
+
+### Recommended local models for agentic coding
+
+Small models (3B–8B) can do simple read/edit/run loops but lose track on longer tasks. Coding-tuned models such as `qwen3-coder` or `qwen2.5-coder` (14B+) are much more reliable.
 
 ## Troubleshooting
 
-### A normal chat prompt fails with `400 Bad Request`
+### "Model ... rejected a request that included tools"
 
-Some local models reject tool-enabled request payloads even when they can answer normal chat prompts.
+The server returned `400` for a request that carried tool definitions. Earlier versions silently retried without tools, which made Agent mode fall back to plain chat. Now the error is shown so you can act on it:
 
-This extension now retries normal chat without tools when that happens, but if you still see it:
-
-1. Run `BBA LocalLLM Bridge: Configure Chat Visibility`
-2. Choose `Balanced (Recommended)`
-3. Run `BBA LocalLLM Bridge: Refresh Models`
-4. Try the prompt again
+1. Run `BBA LocalLLM Bridge: Inspect Tool Support` and check the model.
+2. Pick a model that supports tool calling, or update Ollama / LM Studio (older versions have weaker tool templates).
+3. Use `strict` visibility mode to hide models whose servers do not report tool support.
 
 ### A model should support tools but does not appear as tool-capable
 
@@ -156,8 +157,9 @@ If needed, explicitly allowlist the model:
 
 Useful commands:
 
-- `npm run compile`
-- `npm run lint`
+- `npm test` runs the unit tests (`src/test`, Node's built-in test runner)
+- `npm run check` compiles, lints and tests
+- `npm run e2e` launches VS Code with the extension and runs a real read → edit → run tool loop against a local model. Defaults to `ollama::qwen2.5:3b`; set `E2E_MODEL` (for example `ollama::qwen3-coder:30b` or `lmstudio::<model id>`) and `VSCODE_EXECUTABLE` to use an installed VS Code.
 - `npm run package`
 
 ## Notes

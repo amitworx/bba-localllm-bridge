@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.0
+
+- Fixed tool calling with LM Studio and other OpenAI-compatible servers: tool-call arguments are sent as JSON strings and tool results carry `tool_call_id`, so the turn after a tool call no longer fails with `400`
+- Removed the silent retry without tools; a rejected tool request now shows a clear error instead of quietly turning Agent mode into plain chat
+- Ollama: read tool support and context length from `/api/show` and send `num_ctx` (new setting `bbaLocalLlmBridge.ollama.contextLength`, default 32768) so agent prompts are no longer truncated at 4096 tokens
+- LM Studio: read tool support and loaded context length from `/api/v1/models` (falls back to `/api/v0/models` and `/v1/models`)
+- Convert tool calls that models write as text (`<tool_call>` JSON, Qwen3-Coder XML, Mistral `[TOOL_CALLS]`, bare JSON) into real tool calls
+- Stream responses when tools are enabled
+- Added unit tests (`npm test`) and an end-to-end agent loop test in a real VS Code (`npm run e2e`)
+
 ## 0.0.3
 
 - Added `Configure Chat Visibility` command to make model visibility in Chat easier to understand and control
