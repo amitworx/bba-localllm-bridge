@@ -8,3 +8,4 @@ package-lock.json
 images/publisher-logo.png
 out/test/**
 out/e2e/**
+.vscode-test/**
