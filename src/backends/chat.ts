@@ -109,16 +109,12 @@ async function runOllamaChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl:
       messages,
       tools: usesTools ? toWireTools(request.tools) : undefined,
       options: request.numCtx ? { num_ctx: request.numCtx } : undefined,
-      stream: !usesTools
+      stream: true
     },
     request,
     fetchImpl
   );
 
-  if (usesTools) {
-    reportOllamaMessage((await response.json()) as OllamaChunk, sink);
-    return;
-  }
   await readNdjson<OllamaChunk>(response, (chunk) => reportOllamaMessage(chunk, sink));
 }
 
@@ -131,25 +127,11 @@ async function runOpenAiChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl:
       messages: toOpenAiMessages(request.messages),
       tools: usesTools ? toWireTools(request.tools) : undefined,
       tool_choice: usesTools ? request.toolMode : undefined,
-      stream: !usesTools
+      stream: true
     },
     request,
     fetchImpl
   );
-
-  if (usesTools) {
-    const json = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string | null; tool_calls?: OpenAiToolDelta[] } }>;
-    };
-    const message = json.choices?.[0]?.message;
-    if (message?.content) {
-      sink.text(message.content);
-    }
-    const calls = new OpenAiToolCallAccumulator();
-    calls.add(message?.tool_calls);
-    calls.flush(sink);
-    return;
-  }
 
   const calls = new OpenAiToolCallAccumulator();
   await readSse(response, (data) => {
@@ -157,8 +139,12 @@ async function runOpenAiChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl:
       return;
     }
     const json = JSON.parse(data) as {
+      error?: { message?: string } | string;
       choices?: Array<{ delta?: { content?: string | null; tool_calls?: OpenAiToolDelta[] } }>;
     };
+    if (json.error) {
+      throw new Error(`Server error: ${typeof json.error === 'string' ? json.error : json.error.message}`);
+    }
     const delta = json.choices?.[0]?.delta;
     if (delta?.content) {
       sink.text(delta.content);
@@ -218,6 +204,7 @@ export async function fetchWithTimeout(
 }
 
 interface OllamaChunk {
+  error?: string;
   message?: {
     content?: string;
     tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: object | string } }>;
@@ -231,6 +218,9 @@ function newCallId(prefix: string): string {
 }
 
 function reportOllamaMessage(chunk: OllamaChunk, sink: ChatSink): void {
+  if (chunk.error) {
+    throw new Error(`Ollama error: ${chunk.error}`);
+  }
   const message = chunk.message;
   if (!message) {
     return;

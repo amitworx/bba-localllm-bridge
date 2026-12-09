@@ -29,6 +29,10 @@ function recorder(): ChatSink & { texts: string[]; calls: Array<{ id: string; na
   };
 }
 
+function sse(...events: object[]): string {
+  return events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join('') + 'data: [DONE]\n\n';
+}
+
 const tool = { name: 'read_file', description: 'Read a file', inputSchema: { type: 'object', properties: {} } };
 
 function request(overrides: Partial<ChatRequest> = {}): ChatRequest {
@@ -62,31 +66,37 @@ test('Ollama: a 400 on a tool-enabled request is surfaced, never retried without
   assert.equal(calls.length, 1);
 });
 
-test('OpenAI: tool calls in a non-streamed reply reach the sink with parsed arguments', async () => {
+test('OpenAI: streamed tool-call deltas are assembled, and tool requests are streamed', async () => {
   const calls: Recorded[] = [];
-  const reply = {
-    choices: [
-      {
-        message: {
-          content: '',
-          tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }]
-        }
-      }
-    ]
-  };
+  const body = sse(
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'read_file', arguments: '' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{"pa' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"a.ts"}' } }] } }] },
+    { choices: [{ delta: {}, finish_reason: 'tool_calls' }] }
+  );
   const sink = recorder();
-  await runOpenAiChat(request(), sink, fakeFetch([{ status: 200, body: JSON.stringify(reply) }], calls));
+  await runOpenAiChat(request(), sink, fakeFetch([{ status: 200, body }], calls));
+  assert.equal(calls[0].body.stream, true);
   assert.deepEqual(sink.calls, [{ id: 'c1', name: 'read_file', input: { path: 'a.ts' } }]);
   assert.equal(calls[0].url, 'http://local/v1/chat/completions');
   assert.equal((calls[0].body.tools as unknown[]).length, 1);
   assert.equal(calls[0].body.tool_choice, 'auto');
 });
 
-test('Ollama: tool calls in a reply reach the sink', async () => {
+test('Ollama: streamed text and tool calls reach the sink, and tool requests are streamed', async () => {
   const calls: Recorded[] = [];
-  const reply = { message: { content: '', tool_calls: [{ function: { name: 'read_file', arguments: { path: 'a.ts' } } }] }, done: true };
+  const body = [
+    { message: { content: 'Reading ' }, done: false },
+    { message: { content: 'it.' }, done: false },
+    { message: { content: '', tool_calls: [{ function: { name: 'read_file', arguments: { path: 'a.ts' } } }] }, done: false },
+    { message: { content: '' }, done: true }
+  ]
+    .map((line) => JSON.stringify(line))
+    .join('\n');
   const sink = recorder();
-  await runOllamaChat(request(), sink, fakeFetch([{ status: 200, body: JSON.stringify(reply) }], calls));
+  await runOllamaChat(request(), sink, fakeFetch([{ status: 200, body }], calls));
+  assert.equal(calls[0].body.stream, true);
+  assert.equal(sink.texts.join(''), 'Reading it.');
   assert.equal(sink.calls.length, 1);
   assert.equal(sink.calls[0].name, 'read_file');
   assert.deepEqual(sink.calls[0].input, { path: 'a.ts' });
@@ -111,9 +121,12 @@ test('Ollama: a tool call written as text is converted to a real tool call', asy
 
 test('OpenAI: a tool call written as text is converted when tools were offered', async () => {
   const calls: Recorded[] = [];
-  const reply = { choices: [{ message: { content: '{"name": "read_file", "arguments": {"path": "b"}}' } }] };
+  const body = sse(
+    { choices: [{ delta: { content: '{"name": "read_file", ' } }] },
+    { choices: [{ delta: { content: '"arguments": {"path": "b"}}' } }] }
+  );
   const sink = recorder();
-  await runOpenAiChat(request(), sink, fakeFetch([{ status: 200, body: JSON.stringify(reply) }], calls));
+  await runOpenAiChat(request(), sink, fakeFetch([{ status: 200, body }], calls));
   assert.deepEqual(sink.calls.map((c) => [c.name, c.input]), [['read_file', { path: 'b' }]]);
 });
 
