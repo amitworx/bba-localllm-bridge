@@ -100,6 +100,33 @@ test('Ollama: numCtx is sent as options.num_ctx', async () => {
   assert.deepEqual(calls[0].body.options, { num_ctx: 32768 });
 });
 
+test('Ollama: a tool call written as text is converted to a real tool call', async () => {
+  const calls: Recorded[] = [];
+  const reply = { message: { content: '<tool_call>{"name":"read_file","arguments":{"path":"a.ts"}}</tool_call>' }, done: true };
+  const sink = recorder();
+  await runOllamaChat(request(), sink, fakeFetch([{ status: 200, body: JSON.stringify(reply) }], calls));
+  assert.deepEqual(sink.calls.map((c) => [c.name, c.input]), [['read_file', { path: 'a.ts' }]]);
+  assert.equal(sink.texts.join(''), '');
+});
+
+test('OpenAI: a tool call written as text is converted when tools were offered', async () => {
+  const calls: Recorded[] = [];
+  const reply = { choices: [{ message: { content: '{"name": "read_file", "arguments": {"path": "b"}}' } }] };
+  const sink = recorder();
+  await runOpenAiChat(request(), sink, fakeFetch([{ status: 200, body: JSON.stringify(reply) }], calls));
+  assert.deepEqual(sink.calls.map((c) => [c.name, c.input]), [['read_file', { path: 'b' }]]);
+});
+
+test('text is not parsed for tool calls when no tools were offered', async () => {
+  const calls: Recorded[] = [];
+  const text = '<tool_call>{"name":"read_file","arguments":{}}</tool_call>';
+  const body = `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: [DONE]\n\n`;
+  const sink = recorder();
+  await runOpenAiChat(request({ tools: [] }), sink, fakeFetch([{ status: 200, body }], calls));
+  assert.equal(sink.texts.join(''), text);
+  assert.equal(sink.calls.length, 0);
+});
+
 test('a 400 without tools is a plain HTTP error', async () => {
   const calls: Recorded[] = [];
   const fetchImpl = fakeFetch([{ status: 400, body: 'nope' }], calls);

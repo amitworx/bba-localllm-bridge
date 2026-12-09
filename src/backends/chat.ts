@@ -3,6 +3,7 @@
 // unit tested with a fake fetch.
 
 import { NeutralMessage, toOllamaMessages, toOpenAiMessages } from '../protocol/messages';
+import { TextToolCallParser } from '../protocol/textToolCalls';
 
 export interface ToolDefinition {
   name: string;
@@ -67,6 +68,31 @@ export function toWireTools(tools: readonly ToolDefinition[]) {
 }
 
 export async function runOllamaChat(request: ChatRequest, sink: ChatSink, fetchImpl: FetchImpl = fetch): Promise<void> {
+  const output = withTextToolCallFallback(request, sink);
+  await runOllamaChatRaw(request, output, fetchImpl);
+  output.end();
+}
+
+export async function runOpenAiChat(request: ChatRequest, sink: ChatSink, fetchImpl: FetchImpl = fetch): Promise<void> {
+  const output = withTextToolCallFallback(request, sink);
+  await runOpenAiChatRaw(request, output, fetchImpl);
+  output.end();
+}
+
+/** When tools were offered, route text through the text-format tool call parser. */
+function withTextToolCallFallback(request: ChatRequest, sink: ChatSink): ChatSink & { end(): void } {
+  if (!request.tools.length) {
+    return { ...sink, end: () => undefined };
+  }
+  const parser = new TextToolCallParser(new Set(request.tools.map((tool) => tool.name)), sink);
+  return {
+    text: (value) => parser.push(value),
+    toolCall: (id, name, input) => sink.toolCall(id, name, input),
+    end: () => parser.end()
+  };
+}
+
+async function runOllamaChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl: FetchImpl): Promise<void> {
   const usesTools = request.tools.length > 0;
   const messages = toOllamaMessages(request.messages);
   if (usesTools && request.toolMode === 'required') {
@@ -96,7 +122,7 @@ export async function runOllamaChat(request: ChatRequest, sink: ChatSink, fetchI
   await readNdjson<OllamaChunk>(response, (chunk) => reportOllamaMessage(chunk, sink));
 }
 
-export async function runOpenAiChat(request: ChatRequest, sink: ChatSink, fetchImpl: FetchImpl = fetch): Promise<void> {
+async function runOpenAiChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl: FetchImpl): Promise<void> {
   const usesTools = request.tools.length > 0;
   const response = await postJson(
     `${request.baseUrl}/v1/chat/completions`,
