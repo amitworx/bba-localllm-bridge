@@ -100,7 +100,7 @@
             "all-chat-models"
           ],
           "default": "balanced",
-          "markdownDescription": "Controls how aggressively models are advertised as chat-capable in the VS Code Chat picker. `balanced` prefers showing likely chat models while retrying without tools if needed, `strict` only advertises tool calling when provider metadata or explicit allowlists say so, and `all-chat-models` advertises every non-embedding model for chat."
+          "markdownDescription": "Controls which models advertise tool calling (needed for Agent mode). `balanced` uses the tool support reported by Ollama/LM Studio and assumes support when the server reports nothing, `strict` only advertises tool calling when the server reports it or the model is allowlisted, and `all-chat-models` advertises every non-embedding model."
         },
         "bbaLocalLlmBridge.ollama.enabled": {
           "type": "boolean",
@@ -111,6 +111,12 @@
           "type": "string",
           "default": "http://127.0.0.1:11434",
           "description": "Base URL for the Ollama server."
+        },
+        "bbaLocalLlmBridge.ollama.contextLength": {
+          "type": "number",
+          "default": 32768,
+          "minimum": 2048,
+          "markdownDescription": "Context window (`num_ctx`) requested from Ollama, capped at the model's own limit. Agent mode prompts with tools are large, so values below 16384 usually truncate instructions. Larger values use more memory."
         },
         "bbaLocalLlmBridge.ollama.models": {
           "type": "array",

@@ -93,6 +93,13 @@ test('Ollama: tool calls in a reply reach the sink', async () => {
   assert.ok(sink.calls[0].id);
 });
 
+test('Ollama: numCtx is sent as options.num_ctx', async () => {
+  const calls: Recorded[] = [];
+  const reply = { message: { content: 'ok' }, done: true };
+  await runOllamaChat(request({ numCtx: 32768 }), recorder(), fakeFetch([{ status: 200, body: JSON.stringify(reply) }], calls));
+  assert.deepEqual(calls[0].body.options, { num_ctx: 32768 });
+});
+
 test('a 400 without tools is a plain HTTP error', async () => {
   const calls: Recorded[] = [];
   const fetchImpl = fakeFetch([{ status: 400, body: 'nope' }], calls);

@@ -17,6 +17,8 @@ export interface ChatRequest {
   messages: readonly NeutralMessage[];
   tools: readonly ToolDefinition[];
   toolMode: 'auto' | 'required';
+  /** Ollama only: context window to request (options.num_ctx). */
+  numCtx?: number;
   timeoutMs: number;
   signal?: AbortSignal;
 }
@@ -80,6 +82,7 @@ export async function runOllamaChat(request: ChatRequest, sink: ChatSink, fetchI
       model: request.modelId,
       messages,
       tools: usesTools ? toWireTools(request.tools) : undefined,
+      options: request.numCtx ? { num_ctx: request.numCtx } : undefined,
       stream: !usesTools
     },
     request,

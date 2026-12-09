@@ -1,13 +1,22 @@
 import * as vscode from 'vscode';
 import { ChatRequest, ChatSink, fetchWithTimeout as fetchWithSignal, runOllamaChat, runOpenAiChat } from './backends/chat';
 import { NeutralMessage, NeutralPart } from './protocol/messages';
+import {
+  ChatModelVisibilityMode,
+  LmStudioModel,
+  ModelMetadata,
+  parseLmStudioModels,
+  parseOllamaShow,
+  planContextWindow,
+  resolveToolSupport
+} from './protocol/metadata';
 
 const PROVIDER_ID = 'bba-local-llm-bridge';
 const CONFIG_SECTION = 'bbaLocalLlmBridge';
 const CACHE_TTL_MS = 30_000;
+const DEFAULT_CONTEXT_LENGTH = 32768;
 
 type ProviderName = 'ollama' | 'lmstudio';
-type ChatModelVisibilityMode = 'balanced' | 'strict' | 'all-chat-models';
 
 interface ProviderConfig {
   defaultProvider: ProviderName;
@@ -16,6 +25,7 @@ interface ProviderConfig {
   ollama: {
     enabled: boolean;
     baseUrl: string;
+    contextLength: number;
     models: string[];
     toolCallingModels: string[];
   };
@@ -35,12 +45,13 @@ interface BackendConfig {
   apiKey?: string;
 }
 
-interface ModelSupportDiagnostic {
-  id: string;
+interface DiscoveredModel {
   provider: ProviderName;
-  name: string;
-  toolCalling: boolean;
-  reason: string;
+  modelId: string;
+  version: string;
+  toolSupport: { supported: boolean; reason: string };
+  vision: boolean;
+  window: { numCtx: number; maxInputTokens: number; maxOutputTokens: number };
 }
 
 interface FetchOptions {
@@ -48,6 +59,7 @@ interface FetchOptions {
   timeoutMs: number;
   token: vscode.CancellationToken;
   headers?: Record<string, string>;
+  body?: string;
 }
 
 interface OllamaTagResponse {
@@ -55,18 +67,6 @@ interface OllamaTagResponse {
     name: string;
     modified_at?: string;
     digest?: string;
-    details?: {
-      family?: string;
-      families?: string[];
-    };
-  }>;
-}
-
-interface LmStudioModelsResponse {
-  data?: Array<{
-    id: string;
-    created?: string | number;
-    capabilities?: string[];
   }>;
 }
 
@@ -96,6 +96,7 @@ export function deactivate(): void {}
 class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
   private modelCache: vscode.LanguageModelChatInformation[] | undefined;
   private cacheTime = 0;
+  private contextWindows = new Map<string, number>();
 
   clearCache(): void {
     this.modelCache = undefined;
@@ -113,15 +114,7 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
       return this.modelCache;
     }
 
-    const tasks: Promise<vscode.LanguageModelChatInformation[]>[] = [];
-    if (config.ollama.enabled) {
-      tasks.push(discoverOllamaModels(config, token));
-    }
-    if (config.lmStudio.enabled) {
-      tasks.push(discoverLmStudioModels(config, token));
-    }
-
-    if (tasks.length === 0) {
+    if (!config.ollama.enabled && !config.lmStudio.enabled) {
       if (!options.silent) {
         void vscode.window.showWarningMessage(
           'BBA LocalLLM Bridge is enabled, but both Ollama and LM Studio are turned off in settings.'
@@ -130,17 +123,9 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
       return [];
     }
 
-    const results = await Promise.allSettled(tasks);
-    const models: vscode.LanguageModelChatInformation[] = [];
-    const errors: string[] = [];
-
-    for (const result of results) {
-      if (result.status === 'fulfilled') {
-        models.push(...result.value);
-      } else {
-        errors.push(String(result.reason instanceof Error ? result.reason.message : result.reason));
-      }
-    }
+    const { discovered, errors } = await discoverModels(config, token);
+    const models = discovered.map((entry) => toChatInformation(entry, config));
+    this.contextWindows = new Map(discovered.map((entry) => [modelKey(entry), entry.window.numCtx]));
 
     if (!models.length && !options.silent && errors.length) {
       void vscode.window.showWarningMessage(
@@ -171,6 +156,7 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
       messages: toNeutralMessages(messages),
       tools: tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })),
       toolMode: options.toolMode === vscode.LanguageModelChatToolMode.Required ? 'required' : 'auto',
+      numCtx: backend.provider === 'ollama' ? this.contextWindows.get(model.id) ?? getConfig().ollama.contextLength : undefined,
       timeoutMs: getConfig().requestTimeoutMs,
       signal: abort.signal
     };
@@ -285,6 +271,7 @@ function getConfig(): ProviderConfig {
     ollama: {
       enabled: config.get<boolean>('ollama.enabled', true),
       baseUrl: config.get<string>('ollama.baseUrl', 'http://127.0.0.1:11434'),
+      contextLength: config.get<number>('ollama.contextLength', DEFAULT_CONTEXT_LENGTH),
       models: config.get<string[]>('ollama.models', []),
       toolCallingModels: config.get<string[]>('ollama.toolCallingModels', [])
     },
@@ -319,89 +306,162 @@ function getBackendForModel(model: vscode.LanguageModelChatInformation): Backend
   };
 }
 
-async function discoverOllamaModels(
-  config: ProviderConfig,
-  token: vscode.CancellationToken
-): Promise<vscode.LanguageModelChatInformation[]> {
-  const url = `${trimTrailingSlash(config.ollama.baseUrl)}/api/tags`;
-  const response = await fetchJson<OllamaTagResponse>(url, {
-    method: 'GET',
-    timeoutMs: config.requestTimeoutMs,
-    token
-  });
-
-  const configured = normalizeAllowlist(config.ollama.models);
-  const models = Array.isArray(response.models) ? response.models : [];
-
-  return models
-    .filter((entry) => !configured.size || configured.has(entry.name))
-    .map((entry) => {
-      const toolSupport = evaluateToolCalling({
-        provider: 'ollama',
-        modelId: entry.name,
-        allowlist: config.ollama.toolCallingModels,
-        metadataCapabilities: entry.details?.families || (entry.details?.family ? [entry.details.family] : []),
-        visibilityMode: config.chatModelVisibility
-      });
-      return {
-      id: `ollama::${entry.name}`,
-      name: entry.name,
-      family: guessFamily(entry.name),
-      version: sanitizeVersion(entry.modified_at || entry.digest || 'local'),
-      maxInputTokens: 32768,
-      maxOutputTokens: 8192,
-      tooltip: `Ollama (${trimTrailingSlash(config.ollama.baseUrl)})`,
-      detail: 'Local Ollama model',
-      capabilities: {
-        imageInput: false,
-        toolCalling: toolSupport.supported
-      }
-    };
-    });
+function modelKey(entry: { provider: ProviderName; modelId: string }): string {
+  return `${entry.provider}::${entry.modelId}`;
 }
 
-async function discoverLmStudioModels(
+function toChatInformation(entry: DiscoveredModel, config: ProviderConfig): vscode.LanguageModelChatInformation {
+  const isOllama = entry.provider === 'ollama';
+  const baseUrl = trimTrailingSlash(isOllama ? config.ollama.baseUrl : config.lmStudio.baseUrl);
+  return {
+    id: modelKey(entry),
+    name: entry.modelId,
+    family: guessFamily(entry.modelId),
+    version: entry.version,
+    maxInputTokens: entry.window.maxInputTokens,
+    maxOutputTokens: entry.window.maxOutputTokens,
+    tooltip: `${isOllama ? 'Ollama' : 'LM Studio'} (${baseUrl}), context ${entry.window.numCtx} tokens`,
+    detail: isOllama ? 'Local Ollama model' : 'Local LM Studio model',
+    capabilities: {
+      imageInput: false,
+      toolCalling: entry.toolSupport.supported
+    }
+  };
+}
+
+async function discoverModels(
   config: ProviderConfig,
   token: vscode.CancellationToken
-): Promise<vscode.LanguageModelChatInformation[]> {
-  const url = `${trimTrailingSlash(config.lmStudio.baseUrl)}/v1/models`;
-  const response = await fetchJson<LmStudioModelsResponse>(url, {
+): Promise<{ discovered: DiscoveredModel[]; errors: string[] }> {
+  const tasks: Promise<DiscoveredModel[]>[] = [];
+  if (config.ollama.enabled) {
+    tasks.push(discoverOllamaModels(config, token));
+  }
+  if (config.lmStudio.enabled) {
+    tasks.push(discoverLmStudioModels(config, token));
+  }
+  const results = await Promise.allSettled(tasks);
+  const discovered: DiscoveredModel[] = [];
+  const errors: string[] = [];
+  for (const result of results) {
+    if (result.status === 'fulfilled') {
+      discovered.push(...result.value);
+    } else {
+      errors.push(String(result.reason instanceof Error ? result.reason.message : result.reason));
+    }
+  }
+  return { discovered, errors };
+}
+
+const ollamaShowCache = new Map<string, ModelMetadata>();
+
+async function discoverOllamaModels(config: ProviderConfig, token: vscode.CancellationToken): Promise<DiscoveredModel[]> {
+  const baseUrl = trimTrailingSlash(config.ollama.baseUrl);
+  const response = await fetchJson<OllamaTagResponse>(`${baseUrl}/api/tags`, {
     method: 'GET',
-    headers: {
-      Authorization: `Bearer ${config.lmStudio.apiKey}`
-    },
     timeoutMs: config.requestTimeoutMs,
     token
   });
 
-  const configured = normalizeAllowlist(config.lmStudio.models);
-  const models = Array.isArray(response.data) ? response.data : [];
+  const configured = new Set(config.ollama.models || []);
+  const models = (Array.isArray(response.models) ? response.models : []).filter(
+    (entry) => !configured.size || configured.has(entry.name)
+  );
 
+  return Promise.all(
+    models.map(async (entry) => {
+      const metadata = await getOllamaMetadata(baseUrl, entry.name, entry.digest, config, token);
+      return {
+        provider: 'ollama' as const,
+        modelId: entry.name,
+        version: sanitizeVersion(entry.modified_at || entry.digest || 'local'),
+        toolSupport: resolveToolSupport({
+          modelId: entry.name,
+          allowlist: config.ollama.toolCallingModels,
+          metadata: metadata.toolCalling,
+          visibilityMode: config.chatModelVisibility
+        }),
+        vision: metadata.vision,
+        window: planContextWindow({ modelContextLength: metadata.contextLength, configured: config.ollama.contextLength })
+      };
+    })
+  );
+}
+
+async function getOllamaMetadata(
+  baseUrl: string,
+  name: string,
+  digest: string | undefined,
+  config: ProviderConfig,
+  token: vscode.CancellationToken
+): Promise<ModelMetadata> {
+  const cacheKey = `${baseUrl}|${name}|${digest || ''}`;
+  const cached = ollamaShowCache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
+  try {
+    const show = await fetchJson<Parameters<typeof parseOllamaShow>[0]>(`${baseUrl}/api/show`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: name }),
+      timeoutMs: config.requestTimeoutMs,
+      token
+    });
+    const metadata = parseOllamaShow(show);
+    ollamaShowCache.set(cacheKey, metadata);
+    return metadata;
+  } catch {
+    return { toolCalling: undefined, vision: false, contextLength: undefined };
+  }
+}
+
+async function discoverLmStudioModels(config: ProviderConfig, token: vscode.CancellationToken): Promise<DiscoveredModel[]> {
+  const baseUrl = trimTrailingSlash(config.lmStudio.baseUrl);
+  const headers = { Authorization: `Bearer ${config.lmStudio.apiKey}` };
+  let models: LmStudioModel[] | undefined;
+  let lastError: unknown;
+  // Prefer LM Studio's native REST API (tool support + context length), then fall back.
+  for (const path of ['/api/v1/models', '/api/v0/models', '/v1/models']) {
+    try {
+      const json = await fetchJson<Parameters<typeof parseLmStudioModels>[0]>(`${baseUrl}${path}`, {
+        method: 'GET',
+        headers,
+        timeoutMs: config.requestTimeoutMs,
+        token
+      });
+      if (Array.isArray(json.models) || Array.isArray(json.data)) {
+        models = parseLmStudioModels(json);
+        break;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  if (!models) {
+    throw lastError instanceof Error ? lastError : new Error(`Could not list LM Studio models at ${baseUrl}`);
+  }
+
+  const configured = new Set(config.lmStudio.models || []);
   return models
     .filter((entry) => !configured.size || configured.has(entry.id))
-    .map((entry) => {
-      const toolSupport = evaluateToolCalling({
-        provider: 'lmstudio',
+    .map((entry) => ({
+      provider: 'lmstudio' as const,
+      modelId: entry.id,
+      version: 'local',
+      toolSupport: resolveToolSupport({
         modelId: entry.id,
         allowlist: config.lmStudio.toolCallingModels,
-        metadataCapabilities: entry.capabilities,
+        metadata: entry.toolCalling,
         visibilityMode: config.chatModelVisibility
-      });
-      return {
-      id: `lmstudio::${entry.id}`,
-      name: entry.id,
-      family: guessFamily(entry.id),
-      version: sanitizeVersion(entry.created || 'local'),
-      maxInputTokens: 32768,
-      maxOutputTokens: 8192,
-      tooltip: `LM Studio (${trimTrailingSlash(config.lmStudio.baseUrl)})`,
-      detail: 'Local LM Studio model',
-      capabilities: {
-        imageInput: false,
-        toolCalling: toolSupport.supported
-      }
-    };
-    });
+      }),
+      vision: entry.vision,
+      // LM Studio fixes the context window when it loads the model; we can only report it.
+      window: planContextWindow({
+        modelContextLength: entry.contextLength,
+        configured: entry.contextLength ?? DEFAULT_CONTEXT_LENGTH
+      })
+    }));
 }
 
 function toNeutralMessages(
@@ -462,55 +522,15 @@ function getUsableTools(
   return tools;
 }
 
-function evaluateToolCalling(options: {
-  provider: ProviderName;
-  modelId: string;
-  allowlist: string[];
-  metadataCapabilities?: string[];
-  visibilityMode: ChatModelVisibilityMode;
-}): { supported: boolean; reason: string } {
-  const configured = normalizeAllowlist(options.allowlist);
-  if (configured.size) {
-    return configured.has(options.modelId)
-      ? { supported: true, reason: 'Configured in tool-calling allowlist.' }
-      : { supported: false, reason: 'Allowlist is configured and this model is not in it.' };
-  }
-
-  const metadata = (options.metadataCapabilities || []).map((entry) => entry.toLowerCase());
-  if (metadata.includes('tool_use')) {
-    return { supported: true, reason: 'Provider metadata reports tool_use capability.' };
-  }
-
-  if (isEmbeddingLikeModel(options.modelId)) {
-    return {
-      supported: false,
-      reason: 'This looks like an embedding or non-chat model, so it is intentionally hidden from chat-focused tool advertising.'
-    };
-  }
-
-  if (options.visibilityMode === 'all-chat-models') {
-    return {
-      supported: true,
-      reason: 'Chat visibility mode is set to all-chat-models, so this non-embedding model is advertised in Chat.'
-    };
-  }
-
-  if (options.visibilityMode === 'balanced') {
-    return {
-      supported: true,
-      reason: 'Chat visibility mode is balanced, so this likely chat-capable model is advertised in Chat and normal chat requests will retry without tools if needed.'
-    };
-  }
-
-  return {
-    supported: false,
-    reason: 'Tool calling is off by default unless provider metadata reports support or the model is explicitly allowlisted.'
-  };
-}
-
 async function inspectToolSupport(provider: LocalLlmChatProvider): Promise<void> {
   provider.clearCache();
-  const diagnostics = await collectModelSupportDiagnostics();
+  const cancellation = new vscode.CancellationTokenSource();
+  let diagnostics: DiscoveredModel[];
+  try {
+    diagnostics = (await discoverModels(getConfig(), cancellation.token)).discovered;
+  } finally {
+    cancellation.dispose();
+  }
 
   if (!diagnostics.length) {
     await vscode.window.showWarningMessage(
@@ -521,9 +541,9 @@ async function inspectToolSupport(provider: LocalLlmChatProvider): Promise<void>
 
   const picked = await vscode.window.showQuickPick(
     diagnostics.map((item) => ({
-      label: `${item.provider === 'ollama' ? 'Ollama' : 'LM Studio'}: ${item.name}`,
-      description: item.toolCalling ? 'Tool calling: supported' : 'Tool calling: not advertised',
-      detail: item.reason,
+      label: `${item.provider === 'ollama' ? 'Ollama' : 'LM Studio'}: ${item.modelId}`,
+      description: `${item.toolSupport.supported ? 'Tool calling: supported' : 'Tool calling: not advertised'} · context ${item.window.numCtx}`,
+      detail: item.toolSupport.reason,
       item
     })),
     {
@@ -536,101 +556,8 @@ async function inspectToolSupport(provider: LocalLlmChatProvider): Promise<void>
   }
 
   await vscode.window.showInformationMessage(
-    `${picked.item.name} (${picked.item.provider}) ${picked.item.toolCalling ? 'supports' : 'does not advertise'} tool calling. ${picked.item.reason}`
+    `${picked.item.modelId} (${picked.item.provider}) ${picked.item.toolSupport.supported ? 'supports' : 'does not advertise'} tool calling. ${picked.item.toolSupport.reason} Context window: ${picked.item.window.numCtx} tokens.`
   );
-}
-
-async function collectModelSupportDiagnostics(): Promise<ModelSupportDiagnostic[]> {
-  const config = getConfig();
-  const cancellation = new vscode.CancellationTokenSource();
-
-  try {
-    const tasks: Promise<ModelSupportDiagnostic[]>[] = [];
-    if (config.ollama.enabled) {
-      tasks.push(discoverOllamaSupportDiagnostics(config, cancellation.token));
-    }
-    if (config.lmStudio.enabled) {
-      tasks.push(discoverLmStudioSupportDiagnostics(config, cancellation.token));
-    }
-
-    const results = await Promise.allSettled(tasks);
-    return results.flatMap((result) => (result.status === 'fulfilled' ? result.value : []));
-  } finally {
-    cancellation.dispose();
-  }
-}
-
-async function discoverOllamaSupportDiagnostics(
-  config: ProviderConfig,
-  token: vscode.CancellationToken
-): Promise<ModelSupportDiagnostic[]> {
-  const url = `${trimTrailingSlash(config.ollama.baseUrl)}/api/tags`;
-  const response = await fetchJson<OllamaTagResponse>(url, {
-    method: 'GET',
-    timeoutMs: config.requestTimeoutMs,
-    token
-  });
-
-  const configured = normalizeAllowlist(config.ollama.models);
-  const models = Array.isArray(response.models) ? response.models : [];
-
-  return models
-    .filter((entry) => !configured.size || configured.has(entry.name))
-    .map((entry) => {
-      const evaluation = evaluateToolCalling({
-        provider: 'ollama',
-        modelId: entry.name,
-        allowlist: config.ollama.toolCallingModels,
-        metadataCapabilities: entry.details?.families || (entry.details?.family ? [entry.details.family] : []),
-        visibilityMode: config.chatModelVisibility
-      });
-
-      return {
-        id: `ollama::${entry.name}`,
-        provider: 'ollama',
-        name: entry.name,
-        toolCalling: evaluation.supported,
-        reason: evaluation.reason
-      };
-    });
-}
-
-async function discoverLmStudioSupportDiagnostics(
-  config: ProviderConfig,
-  token: vscode.CancellationToken
-): Promise<ModelSupportDiagnostic[]> {
-  const url = `${trimTrailingSlash(config.lmStudio.baseUrl)}/v1/models`;
-  const response = await fetchJson<LmStudioModelsResponse>(url, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${config.lmStudio.apiKey}`
-    },
-    timeoutMs: config.requestTimeoutMs,
-    token
-  });
-
-  const configured = normalizeAllowlist(config.lmStudio.models);
-  const models = Array.isArray(response.data) ? response.data : [];
-
-  return models
-    .filter((entry) => !configured.size || configured.has(entry.id))
-    .map((entry) => {
-      const evaluation = evaluateToolCalling({
-        provider: 'lmstudio',
-        modelId: entry.id,
-        allowlist: config.lmStudio.toolCallingModels,
-        metadataCapabilities: entry.capabilities,
-        visibilityMode: config.chatModelVisibility
-      });
-
-      return {
-        id: `lmstudio::${entry.id}`,
-        provider: 'lmstudio',
-        name: entry.id,
-        toolCalling: evaluation.supported,
-        reason: evaluation.reason
-      };
-    });
 }
 
 async function fetchJson<T>(url: string, options: FetchOptions): Promise<T> {
@@ -638,27 +565,11 @@ async function fetchJson<T>(url: string, options: FetchOptions): Promise<T> {
   const subscription = options.token.onCancellationRequested(() => abort.abort());
   let response: Response;
   try {
-    response = await fetchWithSignal(url, { method: options.method, headers: options.headers }, options.timeoutMs, abort.signal);
+    response = await fetchWithSignal(url, { method: options.method, headers: options.headers, body: options.body }, options.timeoutMs, abort.signal);
   } finally {
     subscription.dispose();
   }
   return (await response.json()) as T;
-}
-
-function normalizeAllowlist(models: string[]): Set<string> {
-  return new Set((models || []).map((item) => String(item)));
-}
-
-function isEmbeddingLikeModel(modelId: string): boolean {
-  const value = modelId.toLowerCase();
-  return [
-    'embed',
-    'embedding',
-    'rerank',
-    'bge-m3',
-    'nomic-embed',
-    'text-embedding'
-  ].some((token) => value.includes(token));
 }
 
 async function configureChatVisibility(provider: LocalLlmChatProvider): Promise<void> {
@@ -668,12 +579,12 @@ async function configureChatVisibility(provider: LocalLlmChatProvider): Promise<
       {
         label: 'Balanced (Recommended)',
         value: 'balanced',
-        detail: 'Show likely chat models in Chat. If a model rejects tool payloads, normal chat retries without tools.'
+        detail: 'Use tool support reported by Ollama/LM Studio; when a server reports nothing, assume the model can call tools.'
       },
       {
         label: 'Strict',
         value: 'strict',
-        detail: 'Only show models as tool-capable when metadata or explicit allowlists say they support it.'
+        detail: 'Only advertise tool calling when the server reports it or the model is allowlisted.'
       },
       {
         label: 'All Chat Models',
