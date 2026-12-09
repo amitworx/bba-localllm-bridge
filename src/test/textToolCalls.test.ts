@@ -92,6 +92,12 @@ test('unknown tool inside <tool_call> is kept as text, not dropped', () => {
   assert.deepEqual(result.calls, []);
 });
 
+test('an empty dangling <tool_call> marker at the end is dropped (seen live from qwen3-coder)', () => {
+  const result = run(['Done, the test passes.', '<tool_call>']);
+  assert.equal(result.text, 'Done, the test passes.');
+  assert.deepEqual(result.calls, []);
+});
+
 test('unterminated <tool_call> with valid JSON still becomes a call', () => {
   const result = run(['<tool_call>\n{"name":"read_file","arguments":{"path":"a"}}']);
   assert.deepEqual(result.calls, [{ name: 'read_file', input: { path: 'a' } }]);

@@ -103,7 +103,12 @@ export function extractToolCalls(
 
   // 1) <tool_call> ... </tool_call> blocks (closing tag optional at the very end).
   if (source.includes('<tool_call>')) {
+    let dropped = false;
     const text = source.replace(/<tool_call>([\s\S]*?)(?:<\/tool_call>|$)/g, (block, inner: string) => {
+      if (!inner.trim()) {
+        dropped = true;
+        return '';
+      }
       const parsed = parseCallBody(inner, toolNames);
       if (!parsed.length) {
         return block;
@@ -111,7 +116,7 @@ export function extractToolCalls(
       calls.push(...parsed);
       return '';
     });
-    return { text: calls.length ? text.trim() : text, calls };
+    return { text: calls.length || dropped ? text.trim() : text, calls };
   }
 
   // 2) Bare <function=...> blocks.
