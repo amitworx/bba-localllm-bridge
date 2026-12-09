@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
-import { NeutralMessage, NeutralPart, OllamaMessage, toOllamaMessages, toOpenAiMessages } from './protocol/messages';
+import { ChatRequest, ChatSink, fetchWithTimeout as fetchWithSignal, runOllamaChat, runOpenAiChat } from './backends/chat';
+import { NeutralMessage, NeutralPart } from './protocol/messages';
 
 const PROVIDER_ID = 'bba-local-llm-bridge';
 const CONFIG_SECTION = 'bbaLocalLlmBridge';
@@ -47,22 +48,6 @@ interface FetchOptions {
   timeoutMs: number;
   token: vscode.CancellationToken;
   headers?: Record<string, string>;
-  body?: string;
-}
-
-class HttpError extends Error {
-  readonly status: number;
-  readonly statusText: string;
-  readonly responseText: string;
-
-  constructor(url: string, status: number, statusText: string, responseText: string) {
-    const detail = responseText ? `: ${responseText}` : '';
-    super(`${url} returned ${status} ${statusText}${detail}`);
-    this.name = 'HttpError';
-    this.status = status;
-    this.statusText = statusText;
-    this.responseText = responseText;
-  }
 }
 
 interface OllamaTagResponse {
@@ -83,24 +68,6 @@ interface LmStudioModelsResponse {
     created?: string | number;
     capabilities?: string[];
   }>;
-}
-
-interface OpenAiToolDelta {
-  index?: number;
-  id?: string;
-  function?: {
-    name?: string;
-    arguments?: string;
-  };
-}
-
-interface OpenAiTool {
-  id?: string;
-  type?: 'function';
-  function?: {
-    name?: string;
-    arguments?: string;
-  };
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -195,12 +162,31 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
   ): Promise<void> {
     const backend = getBackendForModel(model);
     const tools = getUsableTools(model, options.tools);
-    if (backend.provider === 'ollama') {
-      await streamOllamaChat(backend, messages, options, tools, progress, token);
-      return;
+    const abort = new AbortController();
+    const subscription = token.onCancellationRequested(() => abort.abort());
+    const request: ChatRequest = {
+      baseUrl: backend.baseUrl,
+      modelId: backend.modelId,
+      apiKey: backend.apiKey,
+      messages: toNeutralMessages(messages),
+      tools: tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })),
+      toolMode: options.toolMode === vscode.LanguageModelChatToolMode.Required ? 'required' : 'auto',
+      timeoutMs: getConfig().requestTimeoutMs,
+      signal: abort.signal
+    };
+    const sink: ChatSink = {
+      text: (value) => progress.report(new vscode.LanguageModelTextPart(value)),
+      toolCall: (id, name, input) => progress.report(new vscode.LanguageModelToolCallPart(id, name, input))
+    };
+    try {
+      if (backend.provider === 'ollama') {
+        await runOllamaChat(request, sink);
+      } else {
+        await runOpenAiChat(request, sink);
+      }
+    } finally {
+      subscription.dispose();
     }
-
-    await streamLmStudioChat(backend, messages, options, tools, progress, token);
   }
 
   async provideTokenCount(
@@ -418,192 +404,6 @@ async function discoverLmStudioModels(
     });
 }
 
-async function streamOllamaChat(
-  backend: BackendConfig,
-  messages: readonly vscode.LanguageModelChatRequestMessage[],
-  options: vscode.ProvideLanguageModelChatResponseOptions,
-  tools: readonly vscode.LanguageModelChatTool[],
-  progress: vscode.Progress<vscode.LanguageModelResponsePart>,
-  token: vscode.CancellationToken
-): Promise<void> {
-  const backendMessages = toOllamaMessages(toNeutralMessages(messages));
-  const requestUsesTools = tools.length > 0;
-  let response: Response;
-  try {
-    response = await fetchWithTimeout(`${backend.baseUrl}/api/chat`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({
-        model: backend.modelId,
-        messages: maybeForceToolModeForOllama(backendMessages, options.toolMode, requestUsesTools),
-        tools: requestUsesTools ? convertTools(tools) : undefined,
-        stream: !requestUsesTools
-      }),
-      timeoutMs: getConfig().requestTimeoutMs,
-      token
-    });
-  } catch (error) {
-    if (shouldRetryWithoutTools(error, requestUsesTools)) {
-      response = await fetchWithTimeout(`${backend.baseUrl}/api/chat`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          model: backend.modelId,
-          messages: backendMessages,
-          stream: true
-        }),
-        timeoutMs: getConfig().requestTimeoutMs,
-        token
-      });
-      await readNdjsonStream(
-        response,
-        (json: { message?: { content?: string; tool_calls?: Array<{ function?: { name?: string; arguments?: object } }> } }) => {
-          reportOllamaResponse(json.message, progress);
-        }
-      );
-      return;
-    }
-    throw error;
-  }
-
-  if (requestUsesTools) {
-    const json = await response.json() as {
-      message?: {
-        content?: string;
-        tool_calls?: Array<{
-          function?: {
-            name?: string;
-            arguments?: object;
-          };
-        }>;
-      };
-    };
-    reportOllamaResponse(json.message, progress);
-    return;
-  }
-
-  await readNdjsonStream(response, (json: { message?: { content?: string; tool_calls?: Array<{ function?: { name?: string; arguments?: object } }> } }) => {
-    reportOllamaResponse(json.message, progress);
-  });
-}
-
-async function streamLmStudioChat(
-  backend: BackendConfig,
-  messages: readonly vscode.LanguageModelChatRequestMessage[],
-  options: vscode.ProvideLanguageModelChatResponseOptions,
-  tools: readonly vscode.LanguageModelChatTool[],
-  progress: vscode.Progress<vscode.LanguageModelResponsePart>,
-  token: vscode.CancellationToken
-): Promise<void> {
-  const requestUsesTools = tools.length > 0;
-  const backendMessages = toOpenAiMessages(toNeutralMessages(messages));
-  let response: Response;
-  try {
-    response = await fetchWithTimeout(`${backend.baseUrl}/v1/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${backend.apiKey || 'lm-studio'}`
-      },
-      body: JSON.stringify({
-        model: backend.modelId,
-        messages: backendMessages,
-        tools: requestUsesTools ? convertTools(tools) : undefined,
-        tool_choice: requestUsesTools ? convertToolChoice(options.toolMode) : undefined,
-        stream: !requestUsesTools
-      }),
-      timeoutMs: getConfig().requestTimeoutMs,
-      token
-    });
-  } catch (error) {
-    if (shouldRetryWithoutTools(error, requestUsesTools)) {
-      response = await fetchWithTimeout(`${backend.baseUrl}/v1/chat/completions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${backend.apiKey || 'lm-studio'}`
-        },
-        body: JSON.stringify({
-          model: backend.modelId,
-          messages: backendMessages,
-          stream: true
-        }),
-        timeoutMs: getConfig().requestTimeoutMs,
-        token
-      });
-
-      const retryToolCalls = new Map<number, { id: string; name: string; argumentsText: string }>();
-      await readSseStream(response, (data) => {
-        if (data === '[DONE]') {
-          flushOpenAiToolCalls(retryToolCalls, progress);
-          return;
-        }
-
-        const json = JSON.parse(data) as {
-          choices?: Array<{
-            delta?: {
-              content?: string;
-              tool_calls?: OpenAiToolDelta[];
-            };
-          }>;
-        };
-        const delta = json.choices?.[0]?.delta;
-        const content = typeof delta?.content === 'string' ? delta.content : '';
-
-        if (content) {
-          progress.report(new vscode.LanguageModelTextPart(content));
-        }
-
-        accumulateOpenAiToolCalls(retryToolCalls, delta?.tool_calls);
-      });
-      return;
-    }
-    throw error;
-  }
-
-  if (requestUsesTools) {
-    const json = await response.json() as {
-      choices?: Array<{
-        message?: {
-          content?: string;
-          tool_calls?: OpenAiTool[];
-        };
-      }>;
-    };
-    reportOpenAiMessage(json.choices?.[0]?.message, progress);
-    return;
-  }
-
-  const toolCalls = new Map<number, { id: string; name: string; argumentsText: string }>();
-  await readSseStream(response, (data) => {
-    if (data === '[DONE]') {
-      flushOpenAiToolCalls(toolCalls, progress);
-      return;
-    }
-
-    const json = JSON.parse(data) as {
-      choices?: Array<{
-        delta?: {
-          content?: string;
-          tool_calls?: OpenAiToolDelta[];
-        };
-      }>;
-    };
-    const delta = json.choices?.[0]?.delta;
-    const content = typeof delta?.content === 'string' ? delta.content : '';
-
-    if (content) {
-      progress.report(new vscode.LanguageModelTextPart(content));
-    }
-
-    accumulateOpenAiToolCalls(toolCalls, delta?.tool_calls);
-  });
-}
-
 function toNeutralMessages(
   messages: readonly vscode.LanguageModelChatRequestMessage[]
 ): NeutralMessage[] {
@@ -660,172 +460,6 @@ function getUsableTools(
     return [];
   }
   return tools;
-}
-
-function convertTools(
-  tools: readonly vscode.LanguageModelChatTool[]
-): Array<{
-  type: 'function';
-  function: {
-    name: string;
-    description: string;
-    parameters: object;
-  };
-}> {
-  return tools.map((tool) => ({
-    type: 'function',
-    function: {
-      name: tool.name,
-      description: tool.description,
-      parameters: tool.inputSchema || {
-        type: 'object',
-        properties: {}
-      }
-    }
-  }));
-}
-
-function convertToolChoice(toolMode: vscode.LanguageModelChatToolMode): 'auto' | 'required' {
-  return toolMode === vscode.LanguageModelChatToolMode.Required ? 'required' : 'auto';
-}
-
-function maybeForceToolModeForOllama(
-  messages: OllamaMessage[],
-  toolMode: vscode.LanguageModelChatToolMode,
-  hasTools: boolean
-): OllamaMessage[] {
-  if (!hasTools || toolMode !== vscode.LanguageModelChatToolMode.Required) {
-    return messages;
-  }
-
-  return [
-    {
-      role: 'system',
-      content: 'You must respond by selecting one or more of the provided tools. Do not answer with plain text until tool results are available.'
-    },
-    ...messages
-  ];
-}
-
-function reportOllamaResponse(
-  message: { content?: string; tool_calls?: Array<{ function?: { name?: string; arguments?: object } }> } | undefined,
-  progress: vscode.Progress<vscode.LanguageModelResponsePart>
-): void {
-  if (!message) {
-    return;
-  }
-
-  if (typeof message.content === 'string' && message.content) {
-    progress.report(new vscode.LanguageModelTextPart(message.content));
-  }
-
-  for (const [index, toolCall] of (message.tool_calls || []).entries()) {
-    const name = toolCall.function?.name;
-    if (!name) {
-      continue;
-    }
-    progress.report(
-      new vscode.LanguageModelToolCallPart(
-        `ollama-call-${Date.now()}-${index}`,
-        name,
-        normalizeToolArguments(toolCall.function?.arguments)
-      )
-    );
-  }
-}
-
-function reportOpenAiMessage(
-  message: { content?: string; tool_calls?: OpenAiTool[] } | undefined,
-  progress: vscode.Progress<vscode.LanguageModelResponsePart>
-): void {
-  if (!message) {
-    return;
-  }
-
-  if (typeof message.content === 'string' && message.content) {
-    progress.report(new vscode.LanguageModelTextPart(message.content));
-  }
-
-  for (const [index, toolCall] of (message.tool_calls || []).entries()) {
-    const name = toolCall.function?.name;
-    if (!name) {
-      continue;
-    }
-    progress.report(
-      new vscode.LanguageModelToolCallPart(
-        toolCall.id || `lmstudio-call-${Date.now()}-${index}`,
-        name,
-        parseOpenAiArguments(toolCall.function?.arguments)
-      )
-    );
-  }
-}
-
-function accumulateOpenAiToolCalls(
-  toolCalls: Map<number, { id: string; name: string; argumentsText: string }>,
-  deltas: OpenAiToolDelta[] | undefined
-): void {
-  for (const delta of deltas || []) {
-    const index = delta.index ?? toolCalls.size;
-    const current = toolCalls.get(index) || {
-      id: delta.id || `lmstudio-call-${Date.now()}-${index}`,
-      name: '',
-      argumentsText: ''
-    };
-
-    if (delta.id) {
-      current.id = delta.id;
-    }
-    if (delta.function?.name) {
-      current.name = delta.function.name;
-    }
-    if (delta.function?.arguments) {
-      current.argumentsText += delta.function.arguments;
-    }
-
-    toolCalls.set(index, current);
-  }
-}
-
-function flushOpenAiToolCalls(
-  toolCalls: Map<number, { id: string; name: string; argumentsText: string }>,
-  progress: vscode.Progress<vscode.LanguageModelResponsePart>
-): void {
-  for (const [, toolCall] of [...toolCalls.entries()].sort((left, right) => left[0] - right[0])) {
-    if (!toolCall.name) {
-      continue;
-    }
-    progress.report(
-      new vscode.LanguageModelToolCallPart(
-        toolCall.id,
-        toolCall.name,
-        parseOpenAiArguments(toolCall.argumentsText)
-      )
-    );
-  }
-  toolCalls.clear();
-}
-
-function parseOpenAiArguments(value: string | undefined): object {
-  if (!value) {
-    return {};
-  }
-
-  try {
-    return JSON.parse(value) as object;
-  } catch {
-    return { raw: value };
-  }
-}
-
-function normalizeToolArguments(value: object | string | undefined): object {
-  if (!value) {
-    return {};
-  }
-  if (typeof value === 'string') {
-    return parseOpenAiArguments(value);
-  }
-  return value;
 }
 
 function evaluateToolCalling(options: {
@@ -1000,108 +634,15 @@ async function discoverLmStudioSupportDiagnostics(
 }
 
 async function fetchJson<T>(url: string, options: FetchOptions): Promise<T> {
-  const response = await fetchWithTimeout(url, options);
-  return (await response.json()) as T;
-}
-
-async function fetchWithTimeout(url: string, options: FetchOptions): Promise<Response> {
-  const controller = new AbortController();
-  const timeout = setTimeout(
-    () => controller.abort(new Error(`Timed out calling ${url}`)),
-    options.timeoutMs
-  );
-  const abortHandler = () => controller.abort(new Error('Request cancelled by VS Code'));
-  const cancellationSubscription = options.token.onCancellationRequested(abortHandler);
-
+  const abort = new AbortController();
+  const subscription = options.token.onCancellationRequested(() => abort.abort());
+  let response: Response;
   try {
-    const response = await fetch(url, {
-      method: options.method,
-      headers: options.headers,
-      body: options.body,
-      signal: controller.signal
-    });
-
-    if (!response.ok) {
-      const responseText = await response.text();
-      throw new HttpError(url, response.status, response.statusText, responseText);
-    }
-
-    return response;
+    response = await fetchWithSignal(url, { method: options.method, headers: options.headers }, options.timeoutMs, abort.signal);
   } finally {
-    clearTimeout(timeout);
-    cancellationSubscription.dispose();
+    subscription.dispose();
   }
-}
-
-async function readSseStream(response: Response, onData: (data: string) => void): Promise<void> {
-  const reader = response.body?.getReader();
-  if (!reader) {
-    throw new Error('LM Studio response body was empty.');
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-
-    buffer += decoder.decode(value, { stream: true });
-    let boundary = findEventBoundary(buffer);
-
-    while (boundary !== -1) {
-      const event = buffer.slice(0, boundary);
-      const offset = buffer.startsWith('\r\n', boundary) ? 4 : 2;
-      buffer = buffer.slice(boundary + offset);
-
-      for (const line of event.split(/\r?\n/)) {
-        if (line.startsWith('data:')) {
-          const data = line.slice(5).trim();
-          if (data) {
-            onData(data);
-          }
-        }
-      }
-
-      boundary = findEventBoundary(buffer);
-    }
-  }
-}
-
-async function readNdjsonStream<T>(response: Response, onLine: (data: T) => void): Promise<void> {
-  const reader = response.body?.getReader();
-  if (!reader) {
-    throw new Error('Ollama response body was empty.');
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-
-    buffer += decoder.decode(value, { stream: true });
-    let boundary = buffer.indexOf('\n');
-
-    while (boundary !== -1) {
-      const line = buffer.slice(0, boundary).trim();
-      buffer = buffer.slice(boundary + 1);
-      if (line) {
-        onLine(JSON.parse(line) as T);
-      }
-      boundary = buffer.indexOf('\n');
-    }
-  }
-
-  const trailing = buffer.trim();
-  if (trailing) {
-    onLine(JSON.parse(trailing) as T);
-  }
+  return (await response.json()) as T;
 }
 
 function normalizeAllowlist(models: string[]): Set<string> {
@@ -1118,14 +659,6 @@ function isEmbeddingLikeModel(modelId: string): boolean {
     'nomic-embed',
     'text-embedding'
   ].some((token) => value.includes(token));
-}
-
-function shouldRetryWithoutTools(error: unknown, requestUsesTools: boolean): boolean {
-  if (!requestUsesTools) {
-    return false;
-  }
-
-  return error instanceof HttpError && error.status === 400;
 }
 
 async function configureChatVisibility(provider: LocalLlmChatProvider): Promise<void> {
@@ -1192,14 +725,3 @@ function trimTrailingSlash(value: string): string {
   return String(value || '').replace(/\/+$/, '');
 }
 
-function findEventBoundary(buffer: string): number {
-  const unixBoundary = buffer.indexOf('\n\n');
-  const windowsBoundary = buffer.indexOf('\r\n\r\n');
-  if (unixBoundary === -1) {
-    return windowsBoundary;
-  }
-  if (windowsBoundary === -1) {
-    return unixBoundary;
-  }
-  return Math.min(unixBoundary, windowsBoundary);
-}

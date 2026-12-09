@@ -1,0 +1,103 @@
+import { test } from 'node:test';
+import * as assert from 'node:assert/strict';
+import { ChatRequest, ChatSink, ToolRequestRejectedError, runOllamaChat, runOpenAiChat } from '../backends/chat';
+
+interface Recorded {
+  url: string;
+  body: Record<string, unknown>;
+}
+
+function fakeFetch(responses: Array<{ status: number; body: string }>, calls: Recorded[]): typeof fetch {
+  return (async (url: string, init?: RequestInit) => {
+    calls.push({ url: String(url), body: JSON.parse(String(init?.body ?? '{}')) });
+    const next = responses.shift();
+    if (!next) {
+      throw new Error('unexpected extra request');
+    }
+    return new Response(next.body, { status: next.status, statusText: next.status === 200 ? 'OK' : 'Bad Request' });
+  }) as typeof fetch;
+}
+
+function recorder(): ChatSink & { texts: string[]; calls: Array<{ id: string; name: string; input: object }> } {
+  const texts: string[] = [];
+  const calls: Array<{ id: string; name: string; input: object }> = [];
+  return {
+    texts,
+    calls,
+    text: (value) => texts.push(value),
+    toolCall: (id, name, input) => calls.push({ id, name, input })
+  };
+}
+
+const tool = { name: 'read_file', description: 'Read a file', inputSchema: { type: 'object', properties: {} } };
+
+function request(overrides: Partial<ChatRequest> = {}): ChatRequest {
+  return {
+    baseUrl: 'http://local',
+    modelId: 'm',
+    messages: [{ role: 'user', parts: [{ kind: 'text', text: 'hi' }] }],
+    tools: [tool],
+    toolMode: 'auto',
+    timeoutMs: 5000,
+    ...overrides
+  };
+}
+
+test('OpenAI: a 400 on a tool-enabled request is surfaced, never retried without tools', async () => {
+  const calls: Recorded[] = [];
+  const fetchImpl = fakeFetch([{ status: 400, body: '{"error":"bad tools"}' }], calls);
+  await assert.rejects(runOpenAiChat(request(), recorder(), fetchImpl), (error: unknown) => {
+    assert.ok(error instanceof ToolRequestRejectedError);
+    assert.match(error.message, /m/);
+    assert.match(error.message, /bad tools/);
+    return true;
+  });
+  assert.equal(calls.length, 1);
+});
+
+test('Ollama: a 400 on a tool-enabled request is surfaced, never retried without tools', async () => {
+  const calls: Recorded[] = [];
+  const fetchImpl = fakeFetch([{ status: 400, body: '{"error":"m does not support tools"}' }], calls);
+  await assert.rejects(runOllamaChat(request(), recorder(), fetchImpl), ToolRequestRejectedError);
+  assert.equal(calls.length, 1);
+});
+
+test('OpenAI: tool calls in a non-streamed reply reach the sink with parsed arguments', async () => {
+  const calls: Recorded[] = [];
+  const reply = {
+    choices: [
+      {
+        message: {
+          content: '',
+          tool_calls: [{ id: 'c1', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.ts"}' } }]
+        }
+      }
+    ]
+  };
+  const sink = recorder();
+  await runOpenAiChat(request(), sink, fakeFetch([{ status: 200, body: JSON.stringify(reply) }], calls));
+  assert.deepEqual(sink.calls, [{ id: 'c1', name: 'read_file', input: { path: 'a.ts' } }]);
+  assert.equal(calls[0].url, 'http://local/v1/chat/completions');
+  assert.equal((calls[0].body.tools as unknown[]).length, 1);
+  assert.equal(calls[0].body.tool_choice, 'auto');
+});
+
+test('Ollama: tool calls in a reply reach the sink', async () => {
+  const calls: Recorded[] = [];
+  const reply = { message: { content: '', tool_calls: [{ function: { name: 'read_file', arguments: { path: 'a.ts' } } }] }, done: true };
+  const sink = recorder();
+  await runOllamaChat(request(), sink, fakeFetch([{ status: 200, body: JSON.stringify(reply) }], calls));
+  assert.equal(sink.calls.length, 1);
+  assert.equal(sink.calls[0].name, 'read_file');
+  assert.deepEqual(sink.calls[0].input, { path: 'a.ts' });
+  assert.ok(sink.calls[0].id);
+});
+
+test('a 400 without tools is a plain HTTP error', async () => {
+  const calls: Recorded[] = [];
+  const fetchImpl = fakeFetch([{ status: 400, body: 'nope' }], calls);
+  await assert.rejects(runOpenAiChat(request({ tools: [] }), recorder(), fetchImpl), (error: unknown) => {
+    assert.ok(!(error instanceof ToolRequestRejectedError));
+    return true;
+  });
+});

@@ -1,0 +1,314 @@
+// HTTP chat clients for Ollama (/api/chat) and OpenAI-compatible servers such
+// as LM Studio (/v1/chat/completions). Free of `vscode` imports so they can be
+// unit tested with a fake fetch.
+
+import { NeutralMessage, toOllamaMessages, toOpenAiMessages } from '../protocol/messages';
+
+export interface ToolDefinition {
+  name: string;
+  description: string;
+  inputSchema?: object;
+}
+
+export interface ChatRequest {
+  baseUrl: string;
+  modelId: string;
+  apiKey?: string;
+  messages: readonly NeutralMessage[];
+  tools: readonly ToolDefinition[];
+  toolMode: 'auto' | 'required';
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+export interface ChatSink {
+  text(value: string): void;
+  toolCall(id: string, name: string, input: object): void;
+}
+
+export class HttpError extends Error {
+  readonly status: number;
+  readonly responseText: string;
+
+  constructor(url: string, status: number, statusText: string, responseText: string) {
+    const detail = responseText ? `: ${responseText}` : '';
+    super(`${url} returned ${status} ${statusText}${detail}`);
+    this.name = 'HttpError';
+    this.status = status;
+    this.responseText = responseText;
+  }
+}
+
+/** The server refused a request that carried tool definitions. */
+export class ToolRequestRejectedError extends Error {
+  constructor(modelId: string, cause: HttpError) {
+    super(
+      `Model "${modelId}" rejected a request that included tools (HTTP ${cause.status}: ${cause.responseText || 'no details'}). ` +
+        'The model or its chat template may not support tool calling. Pick a tool-capable model, ' +
+        'or check the model in "BBA LocalLLM Bridge: Inspect Tool Support".'
+    );
+    this.name = 'ToolRequestRejectedError';
+  }
+}
+
+type FetchImpl = typeof fetch;
+
+export function toWireTools(tools: readonly ToolDefinition[]) {
+  return tools.map((tool) => ({
+    type: 'function' as const,
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.inputSchema || { type: 'object', properties: {} }
+    }
+  }));
+}
+
+export async function runOllamaChat(request: ChatRequest, sink: ChatSink, fetchImpl: FetchImpl = fetch): Promise<void> {
+  const usesTools = request.tools.length > 0;
+  const messages = toOllamaMessages(request.messages);
+  if (usesTools && request.toolMode === 'required') {
+    messages.unshift({
+      role: 'system',
+      content: 'You must respond by calling one or more of the provided tools.'
+    });
+  }
+
+  const response = await postJson(
+    `${request.baseUrl}/api/chat`,
+    {
+      model: request.modelId,
+      messages,
+      tools: usesTools ? toWireTools(request.tools) : undefined,
+      stream: !usesTools
+    },
+    request,
+    fetchImpl
+  );
+
+  if (usesTools) {
+    reportOllamaMessage((await response.json()) as OllamaChunk, sink);
+    return;
+  }
+  await readNdjson<OllamaChunk>(response, (chunk) => reportOllamaMessage(chunk, sink));
+}
+
+export async function runOpenAiChat(request: ChatRequest, sink: ChatSink, fetchImpl: FetchImpl = fetch): Promise<void> {
+  const usesTools = request.tools.length > 0;
+  const response = await postJson(
+    `${request.baseUrl}/v1/chat/completions`,
+    {
+      model: request.modelId,
+      messages: toOpenAiMessages(request.messages),
+      tools: usesTools ? toWireTools(request.tools) : undefined,
+      tool_choice: usesTools ? request.toolMode : undefined,
+      stream: !usesTools
+    },
+    request,
+    fetchImpl
+  );
+
+  if (usesTools) {
+    const json = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string | null; tool_calls?: OpenAiToolDelta[] } }>;
+    };
+    const message = json.choices?.[0]?.message;
+    if (message?.content) {
+      sink.text(message.content);
+    }
+    const calls = new OpenAiToolCallAccumulator();
+    calls.add(message?.tool_calls);
+    calls.flush(sink);
+    return;
+  }
+
+  const calls = new OpenAiToolCallAccumulator();
+  await readSse(response, (data) => {
+    if (data === '[DONE]') {
+      return;
+    }
+    const json = JSON.parse(data) as {
+      choices?: Array<{ delta?: { content?: string | null; tool_calls?: OpenAiToolDelta[] } }>;
+    };
+    const delta = json.choices?.[0]?.delta;
+    if (delta?.content) {
+      sink.text(delta.content);
+    }
+    calls.add(delta?.tool_calls);
+  });
+  calls.flush(sink);
+}
+
+async function postJson(
+  url: string,
+  body: object,
+  request: ChatRequest,
+  fetchImpl: FetchImpl
+): Promise<Response> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (request.apiKey) {
+    headers.Authorization = `Bearer ${request.apiKey}`;
+  }
+  try {
+    return await fetchWithTimeout(
+      url,
+      { method: 'POST', headers, body: JSON.stringify(body) },
+      request.timeoutMs,
+      request.signal,
+      fetchImpl
+    );
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 400 && request.tools.length > 0) {
+      throw new ToolRequestRejectedError(request.modelId, error);
+    }
+    throw error;
+  }
+}
+
+export async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  fetchImpl: FetchImpl = fetch
+): Promise<Response> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new Error(`Timed out calling ${url}`)), timeoutMs);
+  const onAbort = () => controller.abort(new Error('Request cancelled'));
+  signal?.addEventListener('abort', onAbort);
+  try {
+    const response = await fetchImpl(url, { ...init, signal: controller.signal });
+    if (!response.ok) {
+      throw new HttpError(url, response.status, response.statusText, await response.text());
+    }
+    return response;
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+interface OllamaChunk {
+  message?: {
+    content?: string;
+    tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: object | string } }>;
+  };
+}
+
+let callCounter = 0;
+function newCallId(prefix: string): string {
+  callCounter += 1;
+  return `${prefix}-${Date.now().toString(36)}-${callCounter}`;
+}
+
+function reportOllamaMessage(chunk: OllamaChunk, sink: ChatSink): void {
+  const message = chunk.message;
+  if (!message) {
+    return;
+  }
+  if (message.content) {
+    sink.text(message.content);
+  }
+  for (const call of message.tool_calls || []) {
+    const name = call.function?.name;
+    if (name) {
+      sink.toolCall(call.id || newCallId('ollama-call'), name, parseArguments(call.function?.arguments));
+    }
+  }
+}
+
+interface OpenAiToolDelta {
+  index?: number;
+  id?: string;
+  function?: { name?: string; arguments?: string | object };
+}
+
+class OpenAiToolCallAccumulator {
+  private readonly calls = new Map<number, { id?: string; name: string; args: string }>();
+
+  add(deltas: OpenAiToolDelta[] | undefined): void {
+    for (const [position, delta] of (deltas || []).entries()) {
+      const index = delta.index ?? position;
+      const current = this.calls.get(index) || { name: '', args: '' };
+      if (delta.id) {
+        current.id = delta.id;
+      }
+      if (delta.function?.name) {
+        current.name = delta.function.name;
+      }
+      const args = delta.function?.arguments;
+      if (args) {
+        current.args += typeof args === 'string' ? args : JSON.stringify(args);
+      }
+      this.calls.set(index, current);
+    }
+  }
+
+  flush(sink: ChatSink): void {
+    for (const [, call] of [...this.calls.entries()].sort((a, b) => a[0] - b[0])) {
+      if (call.name) {
+        sink.toolCall(call.id || newCallId('call'), call.name, parseArguments(call.args));
+      }
+    }
+    this.calls.clear();
+  }
+}
+
+export function parseArguments(value: object | string | undefined): object {
+  if (!value) {
+    return {};
+  }
+  if (typeof value !== 'string') {
+    return value;
+  }
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as object) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function readSse(response: Response, onData: (data: string) => void): Promise<void> {
+  await readLines(response, (line) => {
+    if (line.startsWith('data:')) {
+      const data = line.slice(5).trim();
+      if (data) {
+        onData(data);
+      }
+    }
+  });
+}
+
+async function readNdjson<T>(response: Response, onChunk: (chunk: T) => void): Promise<void> {
+  await readLines(response, (line) => onChunk(JSON.parse(line) as T));
+}
+
+async function readLines(response: Response, onLine: (line: string) => void): Promise<void> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new Error('Response body was empty.');
+  }
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    let newline = buffer.indexOf('\n');
+    while (newline !== -1) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (line) {
+        onLine(line);
+      }
+      newline = buffer.indexOf('\n');
+    }
+  }
+  const trailing = (buffer + decoder.decode()).trim();
+  if (trailing) {
+    onLine(trailing);
+  }
+}
