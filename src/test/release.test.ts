@@ -4,8 +4,7 @@ import {
   parseReleaseTag,
   assertTagMatchesVersion,
   extractChangelogSection,
-  checkVsixContents,
-  publishedState
+  checkVsixContents
 } from '../release/releaseCheck';
 
 test('parseReleaseTag accepts stable vX.Y.Z tags and full tag refs', () => {
@@ -133,25 +132,3 @@ test('checkVsixContents rejects any file outside the allowlist (seen: build scra
   assert.deepEqual(problems, extra.map((f) => `VSIX must not contain ${f} (unexpected file)`));
 });
 
-test('publishedState reads vsce show --json output', () => {
-  const show = JSON.stringify({ versions: [{ version: '0.1.0' }, { version: '0.0.3' }], versionsTruncated: false });
-  assert.equal(publishedState(show, '0.1.0'), 'published');
-  assert.equal(publishedState(show, '0.1.2'), 'not-published');
-});
-
-test('publishedState treats a missing extension as not published', () => {
-  // `vsce show <unknown id> --json` prints "undefined" and exits 0.
-  assert.equal(publishedState('undefined\n', '0.1.2'), 'not-published');
-});
-
-test('publishedState is unknown when the version list is truncated', () => {
-  const show = JSON.stringify({ versions: [{ version: '0.1.0' }], versionsTruncated: true });
-  assert.equal(publishedState(show, '0.0.1'), 'unknown');
-  assert.equal(publishedState(show, '0.1.0'), 'published');
-});
-
-test('publishedState fails closed on unexpected output', () => {
-  assert.throws(() => publishedState('', '0.1.2'), /vsce show/);
-  assert.throws(() => publishedState('Error: network', '0.1.2'), /vsce show/);
-  assert.throws(() => publishedState('{"name":"x"}', '0.1.2'), /vsce show/);
-});

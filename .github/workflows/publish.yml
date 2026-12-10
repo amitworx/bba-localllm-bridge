@@ -1,15 +1,18 @@
 name: Publish release
 
 # Publishes to the VS Code Marketplace with OIDC Trusted Publishing (no PAT or
-# stored secret), then creates a GitHub release with the same VSIX.
+# stored secret), then creates a GitHub release with the published VSIX.
 #
 # Runs only when a tag starting with "v" is pushed. Branch pushes and pull
 # requests never run this workflow. The verify job then rejects anything that is
-# not exactly vMAJOR.MINOR.PATCH, equal to package.json, on a commit in main.
+# not exactly vMAJOR.MINOR.PATCH, equal to package.json, on a commit from the
+# first-parent history of main (or release/MAJOR.MINOR for maintenance releases).
 #
 # The Marketplace trust policy for amitworx matches this repository, this file
 # name (publish.yml) and the "marketplace" environment. Renaming the file or the
 # environment breaks publishing until the policy is updated. See docs/RELEASING.md.
+#
+# Static security checks for this file: src/test/workflows.test.ts.
 
 on:
   push:
@@ -23,6 +26,11 @@ permissions: {}
 concurrency:
   group: marketplace-publish
   cancel-in-progress: false
+
+defaults:
+  run:
+    # bash --noprofile --norc -eo pipefail
+    shell: bash
 
 env:
   NODE_VERSION: '24'
@@ -41,19 +49,19 @@ jobs:
       vsix: ${{ steps.prepare.outputs.vsix }}
       extension_id: ${{ steps.prepare.outputs.extension_id }}
       sha256: ${{ steps.package.outputs.sha256 }}
-      published_state: ${{ steps.published.outputs.state }}
+      published_state: ${{ steps.published.outputs.published_state }}
     steps:
-      - name: Check out the tagged commit with full history
+      - name: Check out the tagged commit with all branches and tags
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check the tag points at this commit and the commit is in main
+      - name: Check the tag points at this commit
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          set -euo pipefail
+          set -u
           # Peel both to commits so lightweight and annotated tags behave the same.
           tag_commit="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
           run_commit="$(git rev-parse --verify "${GITHUB_SHA}^{commit}")"
@@ -62,11 +70,7 @@ jobs:
             echo "::error::Tag ${TAG} resolves to ${tag_commit}, but the run is for ${run_commit} (checked out ${head_commit})"
             exit 1
           fi
-          if ! git merge-base --is-ancestor "${tag_commit}" refs/remotes/origin/main; then
-            echo "::error::Commit ${tag_commit} (tag ${TAG}) is not on main. Release tags must point at a commit already merged into main."
-            exit 1
-          fi
-          echo "Tag ${TAG} -> ${tag_commit}, contained in main."
+          echo "Tag ${TAG} -> ${tag_commit}"
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -84,16 +88,19 @@ jobs:
         env:
           REF: ${{ github.ref }}
         run: |
-          set -euo pipefail
+          set -u
           mkdir -p "${RUNNER_TEMP}/release"
           node out/release/cli.js prepare --ref "${REF}" --notes-out "${RUNNER_TEMP}/release/release-notes.md"
+
+      - name: Check the release source (first-parent of main or release/X.Y, version moves forward)
+        run: node out/release/cli.js check-source --commit HEAD
 
       - name: Package the VSIX
         id: package
         env:
           VSIX: ${{ steps.prepare.outputs.vsix }}
         run: |
-          set -euo pipefail
+          set -u
           npx --no-install vsce package --out "${RUNNER_TEMP}/release/${VSIX}"
           cd "${RUNNER_TEMP}/release"
           sha256sum "${VSIX}" > "${VSIX}.sha256"
@@ -104,7 +111,7 @@ jobs:
         env:
           VSIX: ${{ steps.prepare.outputs.vsix }}
         run: |
-          set -euo pipefail
+          set -u
           work="${RUNNER_TEMP}/vsix-check"
           mkdir -p "${work}"
           unzip -Z1 "${RUNNER_TEMP}/release/${VSIX}" > "${work}/files.txt"
@@ -113,13 +120,8 @@ jobs:
 
       - name: Check whether this version is already on the Marketplace
         id: published
-        env:
-          EXTENSION_ID: ${{ steps.prepare.outputs.extension_id }}
-          VERSION: ${{ steps.prepare.outputs.version }}
-        run: |
-          set -euo pipefail
-          npx --no-install vsce show "${EXTENSION_ID}" --json > "${RUNNER_TEMP}/marketplace.json"
-          node out/release/cli.js published-state --show "${RUNNER_TEMP}/marketplace.json" --version "${VERSION}"
+        # Gallery query and package download must agree; anything ambiguous fails the run.
+        run: node out/release/cli.js published-state
 
       - name: Keep the validated VSIX for the next jobs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -132,8 +134,8 @@ jobs:
   publish:
     name: Publish to the VS Code Marketplace
     needs: verify
-    # Skip (never republish) when the Marketplace already lists this version.
-    if: needs.verify.outputs.published_state != 'published'
+    # Only when the Marketplace has proven the version absent. Never republish.
+    if: needs.verify.outputs.published_state == 'not-published'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment:
@@ -166,7 +168,7 @@ jobs:
           VSIX: ${{ needs.verify.outputs.vsix }}
           EXPECTED_SHA256: ${{ needs.verify.outputs.sha256 }}
         run: |
-          set -euo pipefail
+          set -u
           cd "${RUNNER_TEMP}/release"
           echo "${EXPECTED_SHA256}  ${VSIX}" | sha256sum --check --strict
 
@@ -181,58 +183,147 @@ jobs:
   github-release:
     name: Create the GitHub release
     needs: [verify, publish]
-    # Runs after a successful publish, or when publish was skipped because the
-    # version was already on the Marketplace (a re-run), never after a failed publish.
+    # After a successful publish, or when publish was skipped because the version
+    # was already on the Marketplace (a re-run). Never after a failed publish.
     if: >-
       !cancelled()
       && needs.verify.result == 'success'
       && (needs.publish.result == 'success' || needs.publish.result == 'skipped')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
-      contents: write # create the release and upload the VSIX
+      contents: write # create the release and upload assets; never overwrites
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - name: Check out the tagged commit (release tooling and changelog)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+
+      - name: Build the release tooling
+        run: |
+          npm ci --ignore-scripts
+          npm run compile
+
+      - name: Release notes from the tagged changelog
+        id: prepare
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          set -u
+          mkdir -p "${RUNNER_TEMP}/notes" "${RUNNER_TEMP}/marketplace" "${RUNNER_TEMP}/existing"
+          node out/release/cli.js prepare --ref "${REF}" --notes-out "${RUNNER_TEMP}/notes/release-notes.md"
+
+      # Only a cross-check: the original artifact may have expired or belong to another attempt.
+      - name: Fetch this run's artifact (optional)
+        id: artifact
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ needs.verify.outputs.version }}
-          path: ${{ runner.temp }}/release
+          path: ${{ runner.temp }}/artifact
 
-      - name: Confirm this is the VSIX that was validated
+      - name: Download the published VSIX from the Marketplace
         env:
-          VSIX: ${{ needs.verify.outputs.vsix }}
-          EXPECTED_SHA256: ${{ needs.verify.outputs.sha256 }}
+          VSIX: ${{ steps.prepare.outputs.vsix }}
+        run: node out/release/cli.js fetch-published --out "${RUNNER_TEMP}/marketplace/${VSIX}"
+
+      - name: Download the existing GitHub release assets, if any
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+          VSIX: ${{ steps.prepare.outputs.vsix }}
         run: |
-          set -euo pipefail
-          cd "${RUNNER_TEMP}/release"
-          echo "${EXPECTED_SHA256}  ${VSIX}" | sha256sum --check --strict
+          set -u
+          names="${RUNNER_TEMP}/existing-assets.txt"
+          errors="${RUNNER_TEMP}/existing-errors.txt"
+          if gh api "repos/${GH_REPO}/releases/tags/${TAG}" --jq '.assets[].name' > "${names}" 2> "${errors}"; then
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+            for asset in "${VSIX}" "${VSIX}.sha256"; do
+              if grep -qxF "${asset}" "${names}"; then
+                gh release download "${TAG}" --dir "${RUNNER_TEMP}/existing" --pattern "${asset}"
+              fi
+            done
+          elif grep -q 'HTTP 404' "${errors}"; then
+            echo "exists=false" >> "${GITHUB_OUTPUT}"
+          else
+            cat "${errors}"
+            exit 1
+          fi
+
+      - name: Decide what to create or upload
+        id: plan
+        env:
+          VSIX: ${{ steps.prepare.outputs.vsix }}
+          EXPECTED_SHA256: ${{ needs.verify.outputs.sha256 }}
+          RELEASE_EXISTS: ${{ steps.existing.outputs.exists }}
+          PUBLISHED_BY_THIS_RUN: ${{ needs.publish.result == 'success' }}
+        run: |
+          set -u
+          artifact="${RUNNER_TEMP}/artifact/${VSIX}"
+          if [ -f "${artifact}" ]; then
+            # The artifact must be the one the verify job validated, or it is not used at all.
+            echo "${EXPECTED_SHA256}  ${artifact}" | sha256sum --check --strict
+          fi
+          node out/release/cli.js plan-release \
+            --marketplace-file "${RUNNER_TEMP}/marketplace/${VSIX}" \
+            --artifact-file "${artifact}" \
+            --published-by-this-run "${PUBLISHED_BY_THIS_RUN}" \
+            --release-exists "${RELEASE_EXISTS}" \
+            --release-dir "${RUNNER_TEMP}/existing" \
+            --checksum-out "${RUNNER_TEMP}/marketplace/${VSIX}.sha256"
 
       - name: Create or complete the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.verify.outputs.tag }}
-          VSIX: ${{ needs.verify.outputs.vsix }}
-          PUBLISHED_BY_THIS_RUN: ${{ needs.publish.result == 'success' }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+          VSIX: ${{ steps.prepare.outputs.vsix }}
+          ACTION: ${{ steps.plan.outputs.action }}
+          UPLOAD_VSIX: ${{ steps.plan.outputs.upload_vsix }}
+          UPLOAD_CHECKSUM: ${{ steps.plan.outputs.upload_checksum }}
         run: |
-          set -euo pipefail
-          cd "${RUNNER_TEMP}/release"
-          if gh release view "${TAG}" --json assets --jq '.assets[].name' > "${RUNNER_TEMP}/assets.txt"; then
-            if grep -qxF "${VSIX}" "${RUNNER_TEMP}/assets.txt"; then
-              echo "Release ${TAG} already has ${VSIX}; leaving it unchanged."
-              exit 0
-            fi
-            if [ "${PUBLISHED_BY_THIS_RUN}" = "true" ]; then
-              gh release upload "${TAG}" "${VSIX}" "${VSIX}.sha256"
-              exit 0
-            fi
-            echo "::error::Release ${TAG} exists without ${VSIX}, and the Marketplace already had this version before this run. Attach the original VSIX by hand (docs/RELEASING.md, Recovery)."
-            exit 1
-          fi
-          if [ "${PUBLISHED_BY_THIS_RUN}" != "true" ]; then
-            echo "::error::The Marketplace already had ${TAG} before this run, so this run's rebuilt VSIX is not the published file. Use 'Re-run failed jobs' on the original run, or follow docs/RELEASING.md, Recovery."
-            exit 1
-          fi
-          gh release create "${TAG}" "${VSIX}" "${VSIX}.sha256" \
-            --verify-tag \
-            --title "${TAG}" \
-            --notes-file release-notes.md
+          set -u
+          dir="${RUNNER_TEMP}/marketplace"
+          case "${ACTION}" in
+            create)
+              gh release create "${TAG}" "${dir}/${VSIX}" "${dir}/${VSIX}.sha256" \
+                --verify-tag \
+                --title "${TAG}" \
+                --notes-file "${RUNNER_TEMP}/notes/release-notes.md"
+              ;;
+            upload)
+              files=()
+              if [ "${UPLOAD_VSIX}" = "true" ]; then files+=("${dir}/${VSIX}"); fi
+              if [ "${UPLOAD_CHECKSUM}" = "true" ]; then files+=("${dir}/${VSIX}.sha256"); fi
+              # No --clobber: existing assets are never replaced.
+              gh release upload "${TAG}" "${files[@]}"
+              ;;
+            none)
+              echo "Release ${TAG} already has the published VSIX and its checksum."
+              ;;
+            *)
+              echo "::error::Unknown release action '${ACTION}'"
+              exit 1
+              ;;
+          esac
+
+      - name: Verify the release assets match the published VSIX
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.prepare.outputs.tag }}
+          VSIX: ${{ steps.prepare.outputs.vsix }}
+        run: |
+          set -u
+          check="${RUNNER_TEMP}/release-check"
+          mkdir -p "${check}"
+          gh release download "${TAG}" --dir "${check}" --pattern "${VSIX}" --pattern "${VSIX}.sha256"
+          cmp "${check}/${VSIX}" "${RUNNER_TEMP}/marketplace/${VSIX}"
+          (cd "${check}" && sha256sum --check --strict "${VSIX}.sha256")

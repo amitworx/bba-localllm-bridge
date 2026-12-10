@@ -11,7 +11,7 @@ VS Code owns chat context, tool execution and approval. Agent mode runs the tool
 | `src/protocol/metadata.ts` | Parses Ollama `/api/show` and LM Studio `/api/v1/models` (falls back to `/api/v0/models`, `/v1/models`); decides tool advertisement and context window. |
 | `src/protocol/textToolCalls.ts` | Streaming fallback parser for tool calls written as text: `<tool_call>` JSON, Qwen3-Coder `<function=...>` XML, Mistral `[TOOL_CALLS]`, bare/fenced/wrapped JSON. Only offered tool names are converted; everything else stays text. |
 | `src/protocol/diagnostics.ts` | Privacy-preserving request description and the opt-in diagnostic tool filter. |
-| `src/release/releaseCheck.ts`, `src/release/cli.ts` | Release gates for `.github/workflows/publish.yml`: stable `vX.Y.Z` tag equal to `package.json`, changelog notes, VSIX allowlist and identity, Marketplace "already published" check. Not shipped in the VSIX. |
+| `src/release/*` | Release gates for `.github/workflows/publish.yml`, driven by `cli.ts`. Not shipped in the VSIX. See docs/RELEASING.md. <br>• `releaseCheck.ts`: tag, version, changelog and VSIX allowlist. <br>• `releaseSource.ts`: first-parent source policy and version ordering. <br>• `publication.ts`: Marketplace publication state, fail-closed. <br>• `releasePlan.ts`: GitHub release recovery, with the Marketplace copy as the source of truth. <br>• `workflowScripts.ts`: extracts `run:` scripts for tests and ShellCheck. |
 | `src/backends/chat.ts` | HTTP clients for Ollama `/api/chat` (NDJSON) and OpenAI-compatible `/v1/chat/completions` (SSE). Always streams; assembles streamed tool-call deltas; surfaces in-stream errors. |
 
 ## Request flow

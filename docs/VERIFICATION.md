@@ -47,3 +47,32 @@ Verified locally on Windows, Node 24.21, `@vscode/vsce` 4.1.1. Nothing was tagge
 - Publish job install: `npm ci --ignore-scripts` in a clean copy still provides a working `vsce` 4.1.1 with `--oidc` and `--packagePath`.
 - `vsce` source (4.1.1): with `--oidc`, the PAT is forced to undefined, combining `--oidc` with `--pat` or `--azure-credential` throws, and the token comes only from `ACTIONS_ID_TOKEN_REQUEST_URL`/`_TOKEN` (audience `marketplace.visualstudio.com`).
 - Not verified: an actual GitHub Actions run, the OIDC token exchange, the `marketplace` environment approval, `gh release` behaviour, and the value of `GITHUB_SHA` for annotated tags. The workflow peels both refs to commits, so either value works.
+
+## Release pipeline, QA remediation 1 (2026-12-10)
+
+Verified locally on Windows, Node 24.21, `@vscode/vsce` 4.1.1. Nothing was tagged, published or released.
+
+- Marketplace behaviour, checked live:
+  - The `vspackage` download of 0.0.3 and 0.1.0 is byte-identical to the VSIX files that were uploaded (same SHA-256). This is the basis for attaching the Marketplace copy to GitHub releases.
+  - The gallery query (`extensionquery`, filterType 7, flags 1) returns `TotalCount` 1 with the versions for this extension, and `TotalCount` 0 with no extensions for an unknown one.
+  - `vspackage` returns 404 `ExtensionAssetNotFoundException` for the unpublished 0.1.2, for an unknown extension and for an unknown publisher.
+  - `vsce show --json` prints a bare `undefined` for an unknown extension and is no longer used.
+- `node out/release/cli.js published-state`: live `not-published` for 0.1.2, and `published` for 0.1.0 (run with a copy of `package.json` set to 0.1.0).
+- `fetch-published` for 0.1.0 downloaded a file with the uploaded file's SHA-256.
+- `plan-release` with real files:
+  - Original artifact, no release: create.
+  - Different artifact on a full re-run: create from the Marketplace copy, with a notice.
+  - Different artifact when this run published: fail.
+  - Marketplace copy missing: fail.
+  - Existing release with only the VSIX: upload the checksum only.
+  - Existing release with a bad checksum: fail.
+- `check-source`: `origin/main` (9d949b7) accepted on the first-parent history of `main`. The unmerged branch head e38826d was rejected.
+- `npm run check`: all unit tests pass. New tests cover:
+  - Publication state (`publication.test.ts`).
+  - Release recovery scenarios (`releasePlan.test.ts`).
+  - The source policy (`releaseSource.test.ts`).
+  - Static workflow security (`workflows.test.ts`).
+- `actionlint` 1.7.12 with ShellCheck 0.11.0 on PATH: no findings in either workflow.
+- ShellCheck 0.11.0 (`shellcheck-py` wheel), `-S style`: no findings on all 20 scripts extracted with `cli.js extract-scripts` (18 from `publish.yml`, 2 from `check.yml`). No exclusions. A deliberately bad script still reports SC2086, so ShellCheck was active.
+- A VSIX packaging dry run in a clean copy: 21 entries; the allowlist check passes; no `node_modules`, `out/release` or `out/test` entries.
+- Not verified: a real GitHub Actions run, the OIDC exchange, the environment approval, and the `gh` release commands against a real release.

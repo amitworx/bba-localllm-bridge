@@ -128,31 +128,3 @@ export function checkVsixContents(files: readonly string[], manifest: Partial<Ex
   }
   return problems;
 }
-
-export type PublishedState = 'published' | 'not-published' | 'unknown';
-
-/**
- * Interprets `vsce show <publisher.name> --json` output. `unknown` means the Marketplace truncated
- * the version list, so absence cannot be proven; the publish step then relies on the Marketplace
- * rejecting a duplicate version. Unexpected output throws so the workflow fails closed.
- */
-export function publishedState(showOutput: string, version: string): PublishedState {
-  const text = showOutput.trim();
-  if (text === 'undefined') {
-    return 'not-published';
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    throw new Error('Could not parse `vsce show --json` output');
-  }
-  const versions = (parsed as { versions?: unknown })?.versions;
-  if (!Array.isArray(versions)) {
-    throw new Error('`vsce show --json` output has no versions list');
-  }
-  if (versions.some((v) => (v as { version?: unknown })?.version === version)) {
-    return 'published';
-  }
-  return (parsed as { versionsTruncated?: unknown }).versionsTruncated === true ? 'unknown' : 'not-published';
-}
