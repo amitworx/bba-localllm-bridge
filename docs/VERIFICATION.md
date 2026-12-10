@@ -1,0 +1,36 @@
+# Verification
+
+## Automated
+
+- `npm run check`: TypeScript compile, ESLint, and unit tests (Node's built-in runner, `src/test`). CI runs it on every push and pull request.
+- `npm run e2e`: launches VS Code with the extension, selects a model through `vscode.lm`, and runs a multi-step tool loop in a temporary workspace (read a buggy `math.js`, write the fix, run `node test.js`). It fails unless the test prints PASS. Set `E2E_MODEL` (for example `ollama::qwen3-coder:30b` or `lmstudio::qwen3-8b`) and `VSCODE_EXECUTABLE` to use an installed VS Code.
+
+## Live results (2026-12-09 and 2026-12-10)
+
+Machine: Windows 11, CPU-only inference, VS Code 1.149, Ollama 0.40.19, LM Studio with `lms` CLI.
+
+| Provider | Model | Context | e2e result |
+| --- | --- | --- | --- |
+| Ollama | qwen2.5:3b | 16384 | PASS: read, write and run in 3 steps |
+| Ollama | qwen3-coder:30b | 16384 | PASS: 5 tool calls, about 2 minutes on CPU |
+| LM Studio | qwen3-8b (trained for tool use) | loaded 40960 max | PASS: 3 native tool calls |
+| LM Studio | qwen2.5-coder-7b-instruct (not trained) | 32768 | PASS, but its text tool-call format varies between turns and it sometimes skips a step |
+
+Not yet verified live: Copilot Agent mode in the Chat panel with its full built-in tool set (dozens of tools), and image input.
+
+## Root causes found (reproduced against Ollama 0.40.19)
+
+1. OpenAI-compatible history sent tool-call `arguments` as an object and tool results without `tool_call_id`. The server returned `400 cannot unmarshal object into ... arguments of type string` on the turn after a tool call. Fixed in 0.1.0.
+2. That 400 triggered a silent retry without tools, so Agent mode degraded into plain chat. Removed in 0.1.0; a clear error is raised instead.
+3. Ollama ran with its 4096-token default context. A 16k-token agent-style prompt was cut to 2,050 evaluated tokens and lost the system prompt. With `num_ctx` 32768 the same prompt was answered correctly. Fixed in 0.1.0.
+4. Tool support was read from Ollama model families, which never contain it. Now read from `/api/show` capabilities.
+
+## Earlier field evidence (October 2026, from PR #1)
+
+Diagnostics from real Copilot Agent requests on qwen3:8b with a 4096-token context: a 34-tool request serialized to about 15 KB of messages plus 59 KB of tool schemas (about 18,700 estimated tokens), while Ollama reported only 2,050 prompt tokens evaluated. The model then answered as text or produced incomplete calls (missing `filePath`, invalid IDs). With a single `read_file` tool the loop worked. This matches root cause 3: Agent mode needs a context well above 16k tokens.
+
+## Diagnostics
+
+Run `BBA LocalLLM Bridge: Show Diagnostics`. Each request logs one JSON line with request ID, provider, model, tool mode, message count, offered and sent tool counts and names, serialized message and schema bytes, a rough characters/4 token estimate and the context size; completion logs duration, text length and tool-call names; errors log type, HTTP status and cancellation. Prompts, file contents, response text, argument values, endpoints and credentials are never logged.
+
+To isolate one tool, set `bbaLocalLlmBridge.diagnosticToolFilter` to `["read_file"]`. A filter that matches none of the offered tools fails the request rather than silently removing tools. Clear it after testing.

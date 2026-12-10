@@ -112,6 +112,10 @@ In LM Studio, prefer models marked as trained for tool use. Others still work th
 
 ## Troubleshooting
 
+### See what is being sent
+
+Run `BBA LocalLLM Bridge: Show Diagnostics`. Each request logs its size, tool count and names, context size, duration and any error, without prompts or file contents. To test one tool on its own, set `bbaLocalLlmBridge.diagnosticToolFilter` to e.g. `["read_file"]`, and clear it afterwards. More in [docs/VERIFICATION.md](docs/VERIFICATION.md).
+
 ### "Model ... rejected a request that included tools"
 
 The server returned `400` for a request that carried tool definitions. Earlier versions silently retried without tools, which made Agent mode fall back to plain chat. Now the error is shown so you can act on it:
@@ -133,7 +137,9 @@ If needed, explicitly allowlist the model:
 
 ## Project structure
 
-- `src/extension.ts` contains the provider implementation
+- `src/extension.ts` registers the provider and commands (see [ARCHITECTURE.md](ARCHITECTURE.md) for all modules)
+- `src/protocol` and `src/backends` hold the request/response logic, unit tested in `src/test`
+- `src/e2e` holds the end-to-end agent loop test
 - `images/icon.png` is the marketplace-safe extension icon
 - `tsconfig.json` compiles to `out/`
 - `.vscode/launch.json` and `.vscode/tasks.json` support `F5` debugging
@@ -158,6 +164,9 @@ If needed, explicitly allowlist the model:
 
 - `BBA LocalLLM Bridge: Manage Provider`
 - `BBA LocalLLM Bridge: Refresh Models`
+- `BBA LocalLLM Bridge: Inspect Tool Support`
+- `BBA LocalLLM Bridge: Configure Chat Visibility`
+- `BBA LocalLLM Bridge: Show Diagnostics`
 
 ## Development
 

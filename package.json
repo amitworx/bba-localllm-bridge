@@ -2,7 +2,7 @@
   "name": "bba-localllm-bridge",
   "displayName": "BBA LocalLLM Bridge",
   "description": "Expose Ollama and LM Studio models in the VS Code chat model picker.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "amitworx",
   "license": "SEE LICENSE IN LICENSE",
   "author": {
@@ -54,7 +54,8 @@
     "onCommand:bbaLocalLlmBridge.manageProvider",
     "onCommand:bbaLocalLlmBridge.refreshModels",
     "onCommand:bbaLocalLlmBridge.inspectToolSupport",
-    "onCommand:bbaLocalLlmBridge.configureChatVisibility"
+    "onCommand:bbaLocalLlmBridge.configureChatVisibility",
+    "onCommand:bbaLocalLlmBridge.showDiagnostics"
   ],
   "contributes": {
     "commands": [
@@ -73,6 +74,10 @@
       {
         "command": "bbaLocalLlmBridge.configureChatVisibility",
         "title": "BBA LocalLLM Bridge: Configure Chat Visibility"
+      },
+      {
+        "command": "bbaLocalLlmBridge.showDiagnostics",
+        "title": "BBA LocalLLM Bridge: Show Diagnostics"
       }
     ],
     "configuration": {
@@ -102,6 +107,15 @@
           ],
           "default": "balanced",
           "markdownDescription": "Controls which models advertise tool calling (needed for Agent mode). `balanced` uses the tool support reported by Ollama/LM Studio and assumes support when the server reports nothing, `strict` only advertises tool calling when the server reports it or the model is allowlisted, and `all-chat-models` advertises every non-embedding model."
+        },
+        "bbaLocalLlmBridge.diagnosticToolFilter": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "scope": "window",
+          "markdownDescription": "Debugging only: send just these exact tool names (for example `read_file`) from the tools VS Code offers. Empty sends all tools. A filter that matches nothing fails the request instead of silently dropping tools. Clear it after testing."
         },
         "bbaLocalLlmBridge.ollama.enabled": {
           "type": "boolean",

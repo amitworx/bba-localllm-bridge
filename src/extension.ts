@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
-import { ChatRequest, ChatSink, fetchWithTimeout as fetchWithSignal, runOllamaChat, runOpenAiChat } from './backends/chat';
+import { ChatRequest, ChatSink, HttpError, fetchWithTimeout as fetchWithSignal, runOllamaChat, runOpenAiChat } from './backends/chat';
+import { applyToolFilter, describeRequest } from './protocol/diagnostics';
 import { NeutralMessage, NeutralPart } from './protocol/messages';
 import {
   ChatModelVisibilityMode,
@@ -16,12 +17,21 @@ const CONFIG_SECTION = 'bbaLocalLlmBridge';
 const CACHE_TTL_MS = 30_000;
 const DEFAULT_CONTEXT_LENGTH = 32768;
 
+let diagnosticOutput: vscode.OutputChannel | undefined;
+let diagnosticRequestId = 0;
+
+/** Writes one JSON line to the Diagnostics output channel. Callers must pass no prompt or file content. */
+function writeDiagnostic(entry: object): void {
+  diagnosticOutput?.appendLine(`${new Date().toISOString()} ${JSON.stringify(entry)}`);
+}
+
 type ProviderName = 'ollama' | 'lmstudio';
 
 interface ProviderConfig {
   defaultProvider: ProviderName;
   requestTimeoutMs: number;
   chatModelVisibility: ChatModelVisibilityMode;
+  diagnosticToolFilter: string[];
   ollama: {
     enabled: boolean;
     baseUrl: string;
@@ -72,8 +82,11 @@ interface OllamaTagResponse {
 
 export function activate(context: vscode.ExtensionContext): void {
   const provider = new LocalLlmChatProvider();
+  diagnosticOutput = vscode.window.createOutputChannel('BBA LocalLLM Bridge Diagnostics');
 
   context.subscriptions.push(
+    diagnosticOutput,
+    vscode.commands.registerCommand('bbaLocalLlmBridge.showDiagnostics', () => diagnosticOutput?.show(true)),
     vscode.lm.registerLanguageModelChatProvider(PROVIDER_ID, provider),
     vscode.commands.registerCommand('bbaLocalLlmBridge.manageProvider', () => manageProvider()),
     vscode.commands.registerCommand('bbaLocalLlmBridge.refreshModels', async () => {
@@ -145,8 +158,11 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
     progress: vscode.Progress<vscode.LanguageModelResponsePart>,
     token: vscode.CancellationToken
   ): Promise<void> {
+    const config = getConfig();
     const backend = getBackendForModel(model);
-    const tools = getUsableTools(model, options.tools);
+    const usable = getUsableTools(model, options.tools);
+    const tools = applyToolFilter(usable, config.diagnosticToolFilter);
+    const contextTokens = this.contextWindows.get(model.id);
     const abort = new AbortController();
     const subscription = token.onCancellationRequested(() => abort.abort());
     const request: ChatRequest = {
@@ -156,13 +172,38 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
       messages: toNeutralMessages(messages),
       tools: tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })),
       toolMode: options.toolMode === vscode.LanguageModelChatToolMode.Required ? 'required' : 'auto',
-      numCtx: backend.provider === 'ollama' ? this.contextWindows.get(model.id) ?? getConfig().ollama.contextLength : undefined,
-      timeoutMs: getConfig().requestTimeoutMs,
+      numCtx: backend.provider === 'ollama' ? contextTokens ?? config.ollama.contextLength : undefined,
+      timeoutMs: config.requestTimeoutMs,
       signal: abort.signal
     };
+
+    const requestId = ++diagnosticRequestId;
+    const started = Date.now();
+    let textChars = 0;
+    const toolCallNames: string[] = [];
+    writeDiagnostic({
+      requestId,
+      event: 'request',
+      ...describeRequest({
+        provider: backend.provider,
+        modelId: backend.modelId,
+        messages: request.messages,
+        offeredToolCount: options.tools?.length ?? 0,
+        tools: request.tools,
+        toolMode: request.toolMode,
+        numCtx: contextTokens
+      })
+    });
+
     const sink: ChatSink = {
-      text: (value) => progress.report(new vscode.LanguageModelTextPart(value)),
-      toolCall: (id, name, input) => progress.report(new vscode.LanguageModelToolCallPart(id, name, input))
+      text: (value) => {
+        textChars += value.length;
+        progress.report(new vscode.LanguageModelTextPart(value));
+      },
+      toolCall: (id, name, input) => {
+        toolCallNames.push(name);
+        progress.report(new vscode.LanguageModelToolCallPart(id, name, input));
+      }
     };
     try {
       if (backend.provider === 'ollama') {
@@ -170,6 +211,19 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
       } else {
         await runOpenAiChat(request, sink);
       }
+      writeDiagnostic({ requestId, event: 'complete', durationMs: Date.now() - started, textChars, toolCallNames });
+    } catch (error) {
+      writeDiagnostic({
+        requestId,
+        event: 'error',
+        durationMs: Date.now() - started,
+        errorType: error instanceof Error ? error.name : typeof error,
+        httpStatus: error instanceof HttpError ? error.status : undefined,
+        cancelled: token.isCancellationRequested,
+        textChars,
+        toolCallNames
+      });
+      throw error;
     } finally {
       subscription.dispose();
     }
@@ -268,6 +322,7 @@ function getConfig(): ProviderConfig {
     defaultProvider: config.get<ProviderName>('defaultProvider', 'ollama'),
     requestTimeoutMs: config.get<number>('requestTimeoutMs', 120000),
     chatModelVisibility: config.get<ChatModelVisibilityMode>('chatModelVisibility', 'balanced'),
+    diagnosticToolFilter: config.get<string[]>('diagnosticToolFilter', []),
     ollama: {
       enabled: config.get<boolean>('ollama.enabled', true),
       baseUrl: config.get<string>('ollama.baseUrl', 'http://127.0.0.1:11434'),

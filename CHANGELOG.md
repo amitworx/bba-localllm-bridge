@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1
+
+- Added `BBA LocalLLM Bridge: Show Diagnostics`: one privacy-preserving JSON line per request (sizes, counts, tool names, duration, error type; never prompts, file contents or arguments)
+- Added the `bbaLocalLlmBridge.diagnosticToolFilter` setting to isolate specific tools while debugging
+- Added project docs (AGENTS, ARCHITECTURE, PROJECT, ROADMAP, docs/VERIFICATION) and a CI check workflow, merged from the earlier tool-contract branch
+- LM Studio: handle tool calls from models not trained for tool use (wrapper tags, fenced or multiple JSON calls), and stop hiding those models from Agent mode
+
 ## 0.1.0
 
 - Fixed tool calling with LM Studio and other OpenAI-compatible servers: tool-call arguments are sent as JSON strings and tool results carry `tool_call_id`, so the turn after a tool call no longer fails with `400`
