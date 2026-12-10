@@ -10,6 +10,7 @@
 import type { ChatSink } from '../backends/chat';
 
 const START_MARKERS = ['<tool_call>', '<function=', '[TOOL_CALLS]'];
+const FENCE = '```';
 
 interface ParsedCall {
   name: string;
@@ -23,9 +24,13 @@ function newId(): string {
 }
 
 export class TextToolCallParser {
-  private mode: 'undecided' | 'stream' | 'hold' = 'undecided';
+  private mode: 'undecided' | 'stream' | 'fence' | 'hold' = 'undecided';
   private pending = '';
   private held = '';
+  private fence = '';
+  private readonly fencedCalls: ParsedCall[] = [];
+  /** Newlines still to drop after a code block that was turned into a call. */
+  private skipNewlines = 0;
 
   constructor(
     private readonly toolNames: ReadonlySet<string>,
@@ -40,14 +45,28 @@ export class TextToolCallParser {
       this.held += text;
       return;
     }
-    this.pending += text;
+    if (this.mode === 'fence') {
+      this.fence += text;
+      this.closeFenceIfComplete();
+      return;
+    }
+    this.pending += this.dropSkippedNewlines(text);
 
     if (this.mode === 'undecided') {
       const trimmed = this.pending.trimStart();
       if (!trimmed) {
         return;
       }
-      if (trimmed.startsWith('{') || trimmed.startsWith('```') || trimmed.startsWith('[')) {
+      if (START_MARKERS.some((marker) => marker.length > trimmed.length && marker.startsWith(trimmed))) {
+        // Could still become a start marker or a wrapper tag: wait for more text.
+        return;
+      }
+      if (
+        trimmed.startsWith('{') ||
+        trimmed.startsWith('```') ||
+        trimmed.startsWith('[') ||
+        (trimmed.startsWith('<') && !startsWithMarkerPrefix(trimmed))
+      ) {
         // Might be a bare JSON call: hold the whole reply and decide at the end.
         this.mode = 'hold';
         this.held = this.pending;
@@ -60,7 +79,21 @@ export class TextToolCallParser {
       this.mode = 'stream';
     }
 
+    this.scanStream();
+  }
+
+  private scanStream(): void {
     const markerIndex = findFirstMarker(this.pending);
+    const fenceIndex = this.pending.indexOf(FENCE);
+    if (fenceIndex !== -1 && (markerIndex === -1 || fenceIndex < markerIndex)) {
+      // A code block mid-reply: hold it until it closes, then decide whether it is a call.
+      this.emitText(this.pending.slice(0, fenceIndex));
+      this.fence = this.pending.slice(fenceIndex);
+      this.pending = '';
+      this.mode = 'fence';
+      this.closeFenceIfComplete();
+      return;
+    }
     if (markerIndex !== -1) {
       this.emitText(this.pending.slice(0, markerIndex));
       this.held = this.pending.slice(markerIndex);
@@ -74,18 +107,60 @@ export class TextToolCallParser {
     this.pending = this.pending.slice(this.pending.length - keep);
   }
 
-  end(): void {
-    const remaining = this.pending + this.held;
-    this.pending = '';
-    this.held = '';
-    if (!remaining) {
+  private closeFenceIfComplete(): void {
+    const firstNewline = this.fence.indexOf('\n');
+    if (firstNewline === -1) {
       return;
     }
-    const { text, calls } = extractToolCalls(remaining, this.toolNames);
-    this.emitText(text);
-    for (const call of calls) {
+    const close = this.fence.indexOf(FENCE, firstNewline);
+    if (close === -1) {
+      return;
+    }
+    const block = this.fence.slice(0, close + FENCE.length);
+    let rest = this.fence.slice(close + FENCE.length);
+    this.fence = '';
+    this.mode = 'stream';
+    const calls = parseCallSequence(block, this.toolNames);
+    if (calls.length) {
+      this.fencedCalls.push(...calls);
+      this.skipNewlines = 2;
+      rest = this.dropSkippedNewlines(rest);
+    } else {
+      this.emitText(block);
+    }
+    if (rest) {
+      this.pending += rest;
+      this.scanStream();
+    }
+  }
+
+  private dropSkippedNewlines(text: string): string {
+    let index = 0;
+    while (this.skipNewlines > 0 && index < text.length && (text[index] === '\n' || text[index] === '\r')) {
+      if (text[index] === '\n') {
+        this.skipNewlines -= 1;
+      }
+      index += 1;
+    }
+    if (index < text.length) {
+      this.skipNewlines = 0;
+    }
+    return text.slice(index);
+  }
+
+  end(): void {
+    const remaining = this.pending + this.fence + this.held;
+    this.pending = '';
+    this.fence = '';
+    this.held = '';
+    const { text, calls } = remaining
+      ? extractToolCalls(remaining, this.toolNames)
+      : { text: '', calls: [] as ParsedCall[] };
+    this.emitText(this.fencedCalls.length ? text.replace(/\s+$/, '') : text);
+    for (const call of [...this.fencedCalls, ...calls]) {
       this.sink.toolCall(newId(), call.name, call.input);
     }
+    this.fencedCalls.length = 0;
   }
 
   private emitText(text: string): void {
@@ -137,7 +212,78 @@ export function extractToolCalls(
   if (parsed.length) {
     return { text: '', calls: parsed };
   }
+
+  // 4) Reply is only several JSON calls, separated by whitespace or code fences.
+  const sequence = parseCallSequence(source, toolNames);
+  if (sequence.length) {
+    return { text: '', calls: sequence };
+  }
+
+  // 5) Whole reply is a JSON call inside one wrapper tag, e.g. <xml>{...}</xml>.
+  const wrapped = /^\s*<([A-Za-z_][\w-]*)>([\s\S]*)<\/\1>\s*$/.exec(source);
+  if (wrapped) {
+    const inner = parseCallBody(wrapped[2], toolNames);
+    if (inner.length) {
+      return { text: '', calls: inner };
+    }
+  }
   return { text: source, calls: [] };
+}
+
+function parseCallSequence(source: string, toolNames: ReadonlySet<string>): ParsedCall[] {
+  const calls: ParsedCall[] = [];
+  let leftover = '';
+  let index = 0;
+  while (index < source.length) {
+    if (source[index] !== '{') {
+      leftover += source[index];
+      index += 1;
+      continue;
+    }
+    const end = findJsonObjectEnd(source, index);
+    if (end === -1) {
+      return [];
+    }
+    const parsed = parseCallBody(source.slice(index, end + 1), toolNames);
+    if (parsed.length !== 1) {
+      return [];
+    }
+    calls.push(parsed[0]);
+    index = end + 1;
+  }
+  // Only fences, language labels and whitespace may remain between the calls.
+  return leftover.replace(/```[a-zA-Z]*/g, '').trim() ? [] : calls;
+}
+
+function findJsonObjectEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  for (let i = start; i < text.length; i += 1) {
+    const char = text[i];
+    if (inString) {
+      if (char === '\\') {
+        i += 1;
+      } else if (char === '"') {
+        inString = false;
+      }
+    } else if (char === '"') {
+      inString = true;
+    } else if (char === '{') {
+      depth += 1;
+    } else if (char === '}') {
+      depth -= 1;
+      if (depth === 0) {
+        return i;
+      }
+    }
+  }
+  return -1;
+}
+
+function startsWithMarkerPrefix(text: string): boolean {
+  // The reply may begin with a real start marker (or a partial one); those are
+  // handled by marker detection, so do not switch to whole-reply holding.
+  return START_MARKERS.some((marker) => text.startsWith(marker));
 }
 
 function parseCallBody(body: string, toolNames: ReadonlySet<string>): ParsedCall[] {
@@ -236,7 +382,7 @@ function findFirstMarker(text: string): number {
 
 function partialMarkerSuffixLength(text: string): number {
   let longest = 0;
-  for (const marker of START_MARKERS) {
+  for (const marker of [...START_MARKERS, FENCE]) {
     for (let length = Math.min(marker.length - 1, text.length); length > longest; length -= 1) {
       if (marker.startsWith(text.slice(text.length - length))) {
         longest = length;

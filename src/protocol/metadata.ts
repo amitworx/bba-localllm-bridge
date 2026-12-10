@@ -57,7 +57,9 @@ export function parseLmStudioModels(json: { models?: LmStudioV1Entry[]; data?: L
       .filter((entry) => entry.key && !isEmbeddingType(entry.type))
       .map((entry) => ({
         id: entry.key as string,
-        toolCalling: entry.capabilities ? entry.capabilities.trained_for_tool_use === true : undefined,
+        // LM Studio offers tools to every LLM (non-trained ones via its default prompt
+        // format), so "not trained" means unknown rather than unsupported.
+        toolCalling: entry.capabilities?.trained_for_tool_use === true ? true : undefined,
         vision: entry.capabilities?.vision === true,
         contextLength: entry.loaded_instances?.[0]?.config?.context_length ?? entry.max_context_length
       }));
@@ -67,11 +69,7 @@ export function parseLmStudioModels(json: { models?: LmStudioV1Entry[]; data?: L
     .filter((entry) => entry.id && !isEmbeddingType(entry.type))
     .map((entry) => ({
       id: entry.id as string,
-      toolCalling: Array.isArray(entry.capabilities)
-        ? entry.capabilities.includes('tool_use')
-        : entry.type
-          ? false
-          : undefined,
+      toolCalling: Array.isArray(entry.capabilities) && entry.capabilities.includes('tool_use') ? true : undefined,
       vision: entry.type === 'vlm',
       contextLength: entry.loaded_context_length ?? entry.max_context_length
     }));

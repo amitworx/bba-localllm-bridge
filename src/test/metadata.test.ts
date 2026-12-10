@@ -38,6 +38,15 @@ test('LM Studio v1 list: reads key, trained_for_tool_use, loaded context and ski
   ]);
 });
 
+test('LM Studio: a model not trained for tool use is "unknown", not "unsupported" (LM Studio still offers tools via its default format)', () => {
+  const v1 = parseLmStudioModels({
+    models: [{ type: 'llm', key: 'qwen2.5-coder', max_context_length: 32768, capabilities: { trained_for_tool_use: false, vision: false } }]
+  });
+  assert.equal(v1[0].toolCalling, undefined);
+  const v0 = parseLmStudioModels({ data: [{ id: 'qwen2.5-coder', type: 'llm', max_context_length: 32768 }] });
+  assert.equal(v0[0].toolCalling, undefined);
+});
+
 test('LM Studio v0 list: capabilities array and loaded_context_length', () => {
   const models = parseLmStudioModels({
     data: [
@@ -48,7 +57,7 @@ test('LM Studio v0 list: capabilities array and loaded_context_length', () => {
   });
   assert.deepEqual(models, [
     { id: 'a', toolCalling: true, vision: false, contextLength: 32768 },
-    { id: 'b', toolCalling: false, vision: true, contextLength: 4096 }
+    { id: 'b', toolCalling: undefined, vision: true, contextLength: 4096 }
   ]);
 });
 
