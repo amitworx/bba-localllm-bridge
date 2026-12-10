@@ -99,6 +99,17 @@ LM Studio fixes the context length when it loads a model. Load the model with at
 
 Small models (3B–8B) can do simple read/edit/run loops but lose track on longer tasks. Coding-tuned models such as `qwen3-coder` or `qwen2.5-coder` (14B+) are much more reliable.
 
+Models verified with the end-to-end test (`npm run e2e`: read a buggy file, fix it, run the test until it passes):
+
+| Provider | Model | Result |
+| --- | --- | --- |
+| Ollama | `qwen3-coder:30b` | Passes; clean native tool calls |
+| Ollama | `qwen2.5:3b` | Passes |
+| LM Studio | `qwen3-8b` | Passes; clean native tool calls (trained for tool use) |
+| LM Studio | `qwen2.5-coder-7b-instruct` | Passes, but its tool-call format varies between turns, so it sometimes skips a step |
+
+In LM Studio, prefer models marked as trained for tool use. Others still work through LM Studio's default tool format and this extension's text fallback parser, but less reliably.
+
 ## Troubleshooting
 
 ### "Model ... rejected a request that included tools"
