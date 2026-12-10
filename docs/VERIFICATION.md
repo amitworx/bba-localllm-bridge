@@ -34,3 +34,16 @@ Diagnostics from real Copilot Agent requests on qwen3:8b with a 4096-token conte
 Run `BBA LocalLLM Bridge: Show Diagnostics`. Each request logs one JSON line with request ID, provider, model, tool mode, message count, offered and sent tool counts and names, serialized message and schema bytes, a rough characters/4 token estimate and the context size; completion logs duration, text length and tool-call names; errors log type, HTTP status and cancellation. Prompts, file contents, response text, argument values, endpoints and credentials are never logged.
 
 To isolate one tool, set `bbaLocalLlmBridge.diagnosticToolFilter` to `["read_file"]`. A filter that matches none of the offered tools fails the request rather than silently removing tools. Clear it after testing.
+
+## Release pipeline (December 2026, OIDC Trusted Publishing branch)
+
+Verified locally on Windows, Node 24.21, `@vscode/vsce` 4.1.1. Nothing was tagged, published or released.
+
+- `npm run check`: compile, lint and all unit tests pass, including `src/test/release.test.ts` (tag, version, changelog, VSIX allowlist and Marketplace-state rules).
+- `actionlint` 1.7.12 (release binary, checksum verified): no findings for `check.yml` and `publish.yml`. Shellcheck was not available, so the `run:` scripts were not shellchecked.
+- The verify job's steps were run by hand in a clean copy, with a separate temp directory standing in for `RUNNER_TEMP`: `npm ci`, `npm run check`, `prepare --ref refs/tags/v0.1.2`, `vsce package`, `check-vsix` (21 entries, passes) and `published-state` (0.1.2 not published; 0.1.0 published). A tag/version mismatch (`v0.1.3`) failed as expected.
+- An earlier dry run wrote scratch files inside the workspace; they were packaged into the VSIX, and the first denylist version of the check missed them. The check is now an allowlist, with a regression test.
+- The `main`-ancestry check was simulated in a throwaway repository: an annotated tag on `main` was accepted, and a tag on a side branch was rejected.
+- Publish job install: `npm ci --ignore-scripts` in a clean copy still provides a working `vsce` 4.1.1 with `--oidc` and `--packagePath`.
+- `vsce` source (4.1.1): with `--oidc`, the PAT is forced to undefined, combining `--oidc` with `--pat` or `--azure-credential` throws, and the token comes only from `ACTIONS_ID_TOKEN_REQUEST_URL`/`_TOKEN` (audience `marketplace.visualstudio.com`).
+- Not verified: an actual GitHub Actions run, the OIDC token exchange, the `marketplace` environment approval, `gh release` behaviour, and the value of `GITHUB_SHA` for annotated tags. The workflow peels both refs to commits, so either value works.

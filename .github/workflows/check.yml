@@ -1,5 +1,10 @@
 name: Bridge checks
-on: [push, pull_request]
+# Branch pushes and pull requests. Release tags are checked by publish.yml,
+# so pushing a tag does not run the same checks twice.
+on:
+  push:
+    branches: ['**']
+  pull_request:
 jobs:
   check:
     runs-on: ubuntu-latest
