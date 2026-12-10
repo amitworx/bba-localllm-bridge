@@ -1,0 +1,65 @@
+name: Release
+
+# Publishes only when a version tag (v1.2.3) is pushed. Pushes to main and pull
+# requests never publish. Only people with write access to the repo can push tags.
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write # create the GitHub release
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # Holds the VSCE_PAT secret. Add required reviewers to this environment in
+    # Settings > Environments for a manual approval step before publishing.
+    environment: marketplace
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Check the tag matches package.json
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version ${version}"
+            exit 1
+          fi
+
+      - run: npm ci
+
+      - name: Compile, lint and unit tests
+        run: npm run check
+
+      - name: Package
+        run: npx vsce package --out "bba-localllm-bridge-${GITHUB_REF_NAME#v}.vsix"
+
+      - name: Publish to the VS Code Marketplace
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ -z "${VSCE_PAT}" ]; then
+            echo "::error::Secret VSCE_PAT is not set on the marketplace environment"
+            exit 1
+          fi
+          npx vsce publish --packagePath "bba-localllm-bridge-${GITHUB_REF_NAME#v}.vsix"
+
+      - name: Create the GitHub release with the VSIX attached
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          notes="$(awk -v v="## ${version}" '$0==v{found=1;next} /^## /{if(found)exit} found' CHANGELOG.md)"
+          gh release create "${GITHUB_REF_NAME}" "bba-localllm-bridge-${version}.vsix" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "${notes:-See CHANGELOG.md}"

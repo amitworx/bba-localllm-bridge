@@ -189,6 +189,8 @@ Useful commands:
 - `npm run e2e` launches VS Code with the extension and runs a real read → edit → run tool loop against a local model. Defaults to `ollama::qwen2.5:3b`; set `E2E_MODEL` (for example `ollama::qwen3-coder:30b` or `lmstudio::<model id>`) and `VSCODE_EXECUTABLE` to use an installed VS Code.
 - `npm run package`
 
+Releases are published by GitHub Actions when a version tag such as `v0.1.2` is pushed. See [docs/RELEASING.md](docs/RELEASING.md).
+
 ## Notes
 
 The provider API used here is documented by VS Code:
