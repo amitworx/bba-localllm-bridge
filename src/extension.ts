@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { ChatRequest, ChatSink, HttpError, fetchWithTimeout as fetchWithSignal, runOllamaChat, runOpenAiChat } from './backends/chat';
+import { ChatRequest, ChatSink, HttpError, fetchJson as fetchJsonGuarded, runOllamaChat, runOpenAiChat } from './backends/chat';
 import { applyToolFilter, describeRequest } from './protocol/diagnostics';
 import { NeutralMessage, NeutralPart } from './protocol/messages';
 import {
@@ -165,6 +165,10 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
     const contextTokens = this.contextWindows.get(model.id);
     const abort = new AbortController();
     const subscription = token.onCancellationRequested(() => abort.abort());
+    if (token.isCancellationRequested) {
+      // Already cancelled: the backend sees an aborted signal and sends nothing.
+      abort.abort();
+    }
     const request: ChatRequest = {
       baseUrl: backend.baseUrl,
       modelId: backend.modelId,
@@ -275,7 +279,7 @@ async function manageProvider(): Promise<void> {
   if (action.label === 'Open Settings') {
     await vscode.commands.executeCommand(
       'workbench.action.openSettings',
-      '@ext:local.bba-localllm-bridge bbaLocalLlmBridge'
+      '@ext:amitworx.bba-localllm-bridge'
     );
     return;
   }
@@ -618,13 +622,16 @@ async function inspectToolSupport(provider: LocalLlmChatProvider): Promise<void>
 async function fetchJson<T>(url: string, options: FetchOptions): Promise<T> {
   const abort = new AbortController();
   const subscription = options.token.onCancellationRequested(() => abort.abort());
-  let response: Response;
   try {
-    response = await fetchWithSignal(url, { method: options.method, headers: options.headers, body: options.body }, options.timeoutMs, abort.signal);
+    return await fetchJsonGuarded<T>(
+      url,
+      { method: options.method, headers: options.headers, body: options.body },
+      options.timeoutMs,
+      abort.signal
+    );
   } finally {
     subscription.dispose();
   }
-  return (await response.json()) as T;
 }
 
 async function configureChatVisibility(provider: LocalLlmChatProvider): Promise<void> {
