@@ -9,3 +9,10 @@ images/publisher-logo.png
 out/test/**
 out/e2e/**
 .vscode-test/**
+AGENTS.md
+ARCHITECTURE.md
+PROJECT.md
+ROADMAP.md
+docs/**
+.github/**
+out/release/**

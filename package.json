@@ -2,7 +2,7 @@
   "name": "bba-localllm-bridge",
   "displayName": "BBA LocalLLM Bridge",
   "description": "Expose Ollama and LM Studio models in the VS Code chat model picker.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "publisher": "amitworx",
   "license": "SEE LICENSE IN LICENSE",
   "author": {
@@ -24,7 +24,13 @@
   ],
   "capabilities": {
     "untrustedWorkspaces": {
-      "supported": true
+      "supported": "limited",
+      "description": "Server endpoints and the API key can only be set in user settings, so a workspace cannot redirect your prompts and code to another server.",
+      "restrictedConfigurations": [
+        "bbaLocalLlmBridge.ollama.baseUrl",
+        "bbaLocalLlmBridge.lmStudio.baseUrl",
+        "bbaLocalLlmBridge.lmStudio.apiKey"
+      ]
     }
   },
   "categories": [
@@ -55,7 +61,9 @@
     "onCommand:bbaLocalLlmBridge.refreshModels",
     "onCommand:bbaLocalLlmBridge.inspectToolSupport",
     "onCommand:bbaLocalLlmBridge.configureChatVisibility",
-    "onCommand:bbaLocalLlmBridge.showDiagnostics"
+    "onCommand:bbaLocalLlmBridge.showDiagnostics",
+    "onCommand:bbaLocalLlmBridge.setLmStudioApiKey",
+    "onCommand:bbaLocalLlmBridge.resetEndpointApprovals"
   ],
   "contributes": {
     "commands": [
@@ -78,6 +86,14 @@
       {
         "command": "bbaLocalLlmBridge.showDiagnostics",
         "title": "BBA LocalLLM Bridge: Show Diagnostics"
+      },
+      {
+        "command": "bbaLocalLlmBridge.setLmStudioApiKey",
+        "title": "BBA LocalLLM Bridge: Set LM Studio API Key"
+      },
+      {
+        "command": "bbaLocalLlmBridge.resetEndpointApprovals",
+        "title": "BBA LocalLLM Bridge: Reset Endpoint Approvals"
       }
     ],
     "configuration": {
@@ -125,7 +141,8 @@
         "bbaLocalLlmBridge.ollama.baseUrl": {
           "type": "string",
           "default": "http://127.0.0.1:11434",
-          "description": "Base URL for the Ollama server."
+          "scope": "machine",
+          "markdownDescription": "Base URL for the Ollama server. User or remote settings only; workspace settings cannot change it. Endpoints that are not on this machine need your approval before anything is sent."
         },
         "bbaLocalLlmBridge.ollama.contextLength": {
           "type": "number",
@@ -157,12 +174,15 @@
         "bbaLocalLlmBridge.lmStudio.baseUrl": {
           "type": "string",
           "default": "http://127.0.0.1:1234",
-          "description": "Base URL for the LM Studio local server."
+          "scope": "machine",
+          "markdownDescription": "Base URL for the LM Studio local server. User or remote settings only; workspace settings cannot change it. Endpoints that are not on this machine need your approval before anything is sent."
         },
         "bbaLocalLlmBridge.lmStudio.apiKey": {
           "type": "string",
           "default": "lm-studio",
-          "markdownDescription": "Optional API key for LM Studio's OpenAI-compatible server. Many local setups accept any non-empty value."
+          "markdownDescription": "Deprecated. Use the `Set LM Studio API Key` command, which stores the key in VS Code secret storage.",
+          "scope": "machine",
+          "markdownDeprecationMessage": "Use the **BBA LocalLLM Bridge: Set LM Studio API Key** command. Keys are kept in VS Code secret storage; a value here is moved there automatically."
         },
         "bbaLocalLlmBridge.lmStudio.models": {
           "type": "array",
@@ -203,8 +223,9 @@
     "@typescript-eslint/eslint-plugin": "^8.38.0",
     "@typescript-eslint/parser": "^8.38.0",
     "@vscode/test-electron": "^3.1.0",
-    "@vscode/vsce": "^3.6.1",
+    "@vscode/vsce": "^4.1.1",
     "eslint": "^9.31.0",
-    "typescript": "^5.8.3"
+    "typescript": "^5.8.3",
+    "yaml": "^2.9.1"
   }
 }

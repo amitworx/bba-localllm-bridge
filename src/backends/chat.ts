@@ -102,7 +102,7 @@ async function runOllamaChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl:
     });
   }
 
-  const response = await postJson(
+  const { response, guard } = await postJson(
     `${request.baseUrl}/api/chat`,
     {
       model: request.modelId,
@@ -115,12 +115,12 @@ async function runOllamaChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl:
     fetchImpl
   );
 
-  await readNdjson<OllamaChunk>(response, (chunk) => reportOllamaMessage(chunk, sink));
+  await readNdjson<OllamaChunk>(response, guard, (chunk) => reportOllamaMessage(chunk, sink));
 }
 
 async function runOpenAiChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl: FetchImpl): Promise<void> {
   const usesTools = request.tools.length > 0;
-  const response = await postJson(
+  const { response, guard } = await postJson(
     `${request.baseUrl}/v1/chat/completions`,
     {
       model: request.modelId,
@@ -134,7 +134,7 @@ async function runOpenAiChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl:
   );
 
   const calls = new OpenAiToolCallAccumulator();
-  await readSse(response, (data) => {
+  await readSse(response, guard, (data) => {
     if (data === '[DONE]') {
       return;
     }
@@ -159,13 +159,13 @@ async function postJson(
   body: object,
   request: ChatRequest,
   fetchImpl: FetchImpl
-): Promise<Response> {
+): Promise<{ response: Response; guard: RequestGuard }> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (request.apiKey) {
     headers.Authorization = `Bearer ${request.apiKey}`;
   }
   try {
-    return await fetchWithTimeout(
+    return await openRequest(
       url,
       { method: 'POST', headers, body: JSON.stringify(body) },
       request.timeoutMs,
@@ -180,26 +180,77 @@ async function postJson(
   }
 }
 
-export async function fetchWithTimeout(
+/**
+ * Owns one HTTP request from send until its body is fully read. Cancellation
+ * and the timeout stay active while the response streams; the timeout is an
+ * inactivity timeout, restarted whenever data arrives.
+ */
+export class RequestGuard {
+  readonly controller = new AbortController();
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private readonly onAbort = () => this.controller.abort(new Error('Request cancelled'));
+
+  constructor(
+    private readonly url: string,
+    private readonly timeoutMs: number,
+    private readonly signal: AbortSignal | undefined
+  ) {
+    if (signal?.aborted) {
+      throw new Error('Request cancelled');
+    }
+    signal?.addEventListener('abort', this.onAbort);
+    this.touch();
+  }
+
+  touch(): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(
+      () => this.controller.abort(new Error(`Timed out: no data from ${this.url} for ${this.timeoutMs} ms`)),
+      this.timeoutMs
+    );
+  }
+
+  dispose(): void {
+    clearTimeout(this.timer);
+    this.signal?.removeEventListener('abort', this.onAbort);
+  }
+}
+
+async function openRequest(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  fetchImpl: FetchImpl
+): Promise<{ response: Response; guard: RequestGuard }> {
+  const guard = new RequestGuard(url, timeoutMs, signal);
+  try {
+    const response = await fetchImpl(url, { ...init, signal: guard.controller.signal });
+    if (!response.ok) {
+      throw new HttpError(url, response.status, response.statusText, await response.text());
+    }
+    return { response, guard };
+  } catch (error) {
+    guard.dispose();
+    throw guard.controller.signal.aborted ? guard.controller.signal.reason ?? error : error;
+  }
+}
+
+/** GET/POST a small JSON document with cancellation and timeout covering the body. */
+export async function fetchJson<T>(
   url: string,
   init: RequestInit,
   timeoutMs: number,
   signal: AbortSignal | undefined,
   fetchImpl: FetchImpl = fetch
-): Promise<Response> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new Error(`Timed out calling ${url}`)), timeoutMs);
-  const onAbort = () => controller.abort(new Error('Request cancelled'));
-  signal?.addEventListener('abort', onAbort);
+): Promise<T> {
+  const { response, guard } = await openRequest(url, init, timeoutMs, signal, fetchImpl);
   try {
-    const response = await fetchImpl(url, { ...init, signal: controller.signal });
-    if (!response.ok) {
-      throw new HttpError(url, response.status, response.statusText, await response.text());
-    }
-    return response;
+    return (await response.json()) as T;
+  } catch (error) {
+    throw guard.controller.signal.aborted ? guard.controller.signal.reason ?? error : error;
   } finally {
-    clearTimeout(timeout);
-    signal?.removeEventListener('abort', onAbort);
+    guard.dispose();
   }
 }
 
@@ -288,8 +339,8 @@ export function parseArguments(value: object | string | undefined): object {
   }
 }
 
-async function readSse(response: Response, onData: (data: string) => void): Promise<void> {
-  await readLines(response, (line) => {
+async function readSse(response: Response, guard: RequestGuard, onData: (data: string) => void): Promise<void> {
+  await readLines(response, guard, (line) => {
     if (line.startsWith('data:')) {
       const data = line.slice(5).trim();
       if (data) {
@@ -299,11 +350,22 @@ async function readSse(response: Response, onData: (data: string) => void): Prom
   });
 }
 
-async function readNdjson<T>(response: Response, onChunk: (chunk: T) => void): Promise<void> {
-  await readLines(response, (line) => onChunk(JSON.parse(line) as T));
+async function readNdjson<T>(response: Response, guard: RequestGuard, onChunk: (chunk: T) => void): Promise<void> {
+  await readLines(response, guard, (line) => onChunk(JSON.parse(line) as T));
 }
 
-async function readLines(response: Response, onLine: (line: string) => void): Promise<void> {
+async function readLines(response: Response, guard: RequestGuard, onLine: (line: string) => void): Promise<void> {
+  try {
+    await readLinesUnguarded(response, guard, onLine);
+  } catch (error) {
+    // Report why the stream stopped (cancelled / timed out) rather than a generic abort error.
+    throw guard.controller.signal.aborted ? guard.controller.signal.reason ?? error : error;
+  } finally {
+    guard.dispose();
+  }
+}
+
+async function readLinesUnguarded(response: Response, guard: RequestGuard, onLine: (line: string) => void): Promise<void> {
   const reader = response.body?.getReader();
   if (!reader) {
     throw new Error('Response body was empty.');
@@ -315,6 +377,7 @@ async function readLines(response: Response, onLine: (line: string) => void): Pr
     if (done) {
       break;
     }
+    guard.touch();
     buffer += decoder.decode(value, { stream: true });
     let newline = buffer.indexOf('\n');
     while (newline !== -1) {

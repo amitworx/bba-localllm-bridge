@@ -9,3 +9,12 @@
 | M4 | Live acceptance | Done for the e2e loop: Ollama qwen2.5:3b and qwen3-coder:30b, LM Studio qwen3-8b and qwen2.5-coder-7b. Pending: Copilot Agent mode in the Chat panel with its full built-in tool set. |
 | M5 | Diagnostics | Done (0.1.1): opt-in Show Diagnostics log (sizes, counts, tool names only) and diagnostic tool filter. |
 | M6 | Next | Model-specific token counting; warn when a request is likely to exceed the context; image input; a harmless live capability probe per model. |
+
+## Release plan (from the December 2026 audit)
+
+| Version | Theme | Items | Status |
+| --- | --- | --- | --- |
+| 0.1.2 | Security and stability | Workspace Trust hardening; secure credential storage; settings identifier fix; cancellation regression tests; endpoint validation; cache invalidation on settings change | Done |
+| 0.2.0 | Provider expansion | Generic OpenAI-compatible endpoints; llama.cpp support; local and self-hosted provider profiles; improved model management | Planned |
+| 0.3.0 | Intelligence and usability | Multimodal models; better token estimation (model-aware instead of characters/4); context usage indicators; performance metrics; model-specific recommendations | Planned |
+| 1.0.0 | Stable release | Compatibility matrix; security audit; cross-platform verification; complete user docs; stable provider interfaces | Planned |
