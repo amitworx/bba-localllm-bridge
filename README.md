@@ -41,7 +41,6 @@ Important settings:
 - `bbaLocalLlmBridge.ollama.models`
 - `bbaLocalLlmBridge.ollama.toolCallingModels`
 - `bbaLocalLlmBridge.lmStudio.baseUrl`
-- `bbaLocalLlmBridge.lmStudio.apiKey`
 - `bbaLocalLlmBridge.lmStudio.models`
 - `bbaLocalLlmBridge.lmStudio.toolCallingModels`
 
@@ -110,6 +109,12 @@ Models verified with the end-to-end test (`npm run e2e`: read a buggy file, fix 
 
 In LM Studio, prefer models marked as trained for tool use. Others still work through LM Studio's default tool format and this extension's text fallback parser, but less reliably.
 
+## Security
+
+- Server endpoints (`ollama.baseUrl`, `lmStudio.baseUrl`) can only be set in user settings, never by a workspace, so opening a project cannot redirect your prompts and code elsewhere.
+- Endpoints on this machine (`localhost`, `127.x`, `::1`) are used directly. Any other address, including a server on your local network, needs a one-time approval. Run `BBA LocalLLM Bridge: Reset Endpoint Approvals` to revoke them.
+- If your LM Studio server needs an API key, set it with `BBA LocalLLM Bridge: Set LM Studio API Key`. It is stored in VS Code secret storage, not in settings.
+
 ## Troubleshooting
 
 ### See what is being sent
@@ -167,6 +172,8 @@ If needed, explicitly allowlist the model:
 - `BBA LocalLLM Bridge: Inspect Tool Support`
 - `BBA LocalLLM Bridge: Configure Chat Visibility`
 - `BBA LocalLLM Bridge: Show Diagnostics`
+- `BBA LocalLLM Bridge: Set LM Studio API Key`
+- `BBA LocalLLM Bridge: Reset Endpoint Approvals`
 
 ## Development
 

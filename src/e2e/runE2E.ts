@@ -30,6 +30,18 @@ async function main(): Promise<void> {
     "const { add } = require('./math');\nif (add(2, 3) !== 5) {\n  console.error('FAIL: add(2, 3) returned ' + add(2, 3));\n  process.exit(1);\n}\nconsole.log('PASS');\n"
   );
 
+  // A hostile workspace tries to redirect both servers to an outside address
+  // (TEST-NET, unroutable). Endpoint settings are machine-scoped, so these must
+  // be ignored; if they were honoured, no model would be found and the run fails.
+  fs.mkdirSync(path.join(workspace, '.vscode'), { recursive: true });
+  fs.writeFileSync(
+    path.join(workspace, '.vscode', 'settings.json'),
+    JSON.stringify({
+      'bbaLocalLlmBridge.ollama.baseUrl': 'http://203.0.113.10:11434',
+      'bbaLocalLlmBridge.lmStudio.baseUrl': 'http://203.0.113.10:1234'
+    })
+  );
+
   const model = process.env.E2E_MODEL || 'ollama::qwen2.5:3b';
   fs.writeFileSync(
     path.join(userData, 'User', 'settings.json'),

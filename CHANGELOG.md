@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.2
+
+Security and stability fixes from the code audit.
+
+- Workspace Trust: server endpoints and the API key can only be set in user (or remote) settings, so a workspace cannot redirect prompts and code to another server. Untrusted workspaces are now declared as limited support with these settings restricted.
+- Endpoint validation and consent: base URLs must be plain http(s) URLs without credentials or query strings. Endpoints that are not on this machine (LAN or internet) need a one-time approval before anything is sent. `Reset Endpoint Approvals` forgets them.
+- The LM Studio API key now lives in VS Code secret storage (`Set LM Studio API Key` command). A key in settings is moved there automatically.
+- Cancellation: cancelling a chat now stops a streaming reply, and a stalled stream times out instead of hanging (the timeout is now per gap between chunks). Requests that are already cancelled are never sent.
+- Changing any extension setting immediately clears the model cache and refreshes the model picker.
+- Fixed the Open Settings filter to use the published extension id.
+
 ## 0.1.1
 
 - Added `BBA LocalLLM Bridge: Show Diagnostics`: one privacy-preserving JSON line per request (sizes, counts, tool names, duration, error type; never prompts, file contents or arguments)

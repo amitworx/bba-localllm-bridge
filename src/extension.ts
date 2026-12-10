@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { ChatRequest, ChatSink, HttpError, fetchJson as fetchJsonGuarded, runOllamaChat, runOpenAiChat } from './backends/chat';
 import { applyToolFilter, describeRequest } from './protocol/diagnostics';
+import { needsConsent, validateEndpoint } from './protocol/endpoints';
 import { NeutralMessage, NeutralPart } from './protocol/messages';
 import {
   ChatModelVisibilityMode,
@@ -18,6 +19,10 @@ const CACHE_TTL_MS = 30_000;
 const DEFAULT_CONTEXT_LENGTH = 32768;
 
 let diagnosticOutput: vscode.OutputChannel | undefined;
+let extensionContext: vscode.ExtensionContext | undefined;
+const APPROVED_ORIGINS_KEY = 'approvedEndpointOrigins';
+const LMSTUDIO_API_KEY_SECRET = 'bbaLocalLlmBridge.lmStudio.apiKey';
+const DEFAULT_LMSTUDIO_API_KEY = 'lm-studio';
 let diagnosticRequestId = 0;
 
 /** Writes one JSON line to the Diagnostics output channel. Callers must pass no prompt or file content. */
@@ -42,7 +47,6 @@ interface ProviderConfig {
   lmStudio: {
     enabled: boolean;
     baseUrl: string;
-    apiKey: string;
     models: string[];
     toolCallingModels: string[];
   };
@@ -81,11 +85,26 @@ interface OllamaTagResponse {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  extensionContext = context;
   const provider = new LocalLlmChatProvider();
   diagnosticOutput = vscode.window.createOutputChannel('BBA LocalLLM Bridge Diagnostics');
+  void migrateLmStudioApiKey(context);
 
   context.subscriptions.push(
     diagnosticOutput,
+    provider,
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration(CONFIG_SECTION)) {
+        // Endpoints, context length and allowlists all change what discovery returns.
+        provider.clearCache();
+      }
+    }),
+    vscode.commands.registerCommand('bbaLocalLlmBridge.setLmStudioApiKey', () => setLmStudioApiKey(provider)),
+    vscode.commands.registerCommand('bbaLocalLlmBridge.resetEndpointApprovals', async () => {
+      await context.globalState.update(APPROVED_ORIGINS_KEY, []);
+      provider.clearCache();
+      await vscode.window.showInformationMessage('BBA LocalLLM Bridge will ask again before contacting any endpoint that is not on this machine.');
+    }),
     vscode.commands.registerCommand('bbaLocalLlmBridge.showDiagnostics', () => diagnosticOutput?.show(true)),
     vscode.lm.registerLanguageModelChatProvider(PROVIDER_ID, provider),
     vscode.commands.registerCommand('bbaLocalLlmBridge.manageProvider', () => manageProvider()),
@@ -106,14 +125,22 @@ export function activate(context: vscode.ExtensionContext): void {
 
 export function deactivate(): void {}
 
-class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
+class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.Disposable {
   private modelCache: vscode.LanguageModelChatInformation[] | undefined;
   private cacheTime = 0;
   private contextWindows = new Map<string, number>();
+  private readonly changeEmitter = new vscode.EventEmitter<void>();
+  readonly onDidChangeLanguageModelChatInformation = this.changeEmitter.event;
 
   clearCache(): void {
     this.modelCache = undefined;
     this.cacheTime = 0;
+    ollamaShowCache.clear();
+    this.changeEmitter.fire();
+  }
+
+  dispose(): void {
+    this.changeEmitter.dispose();
   }
 
   async provideLanguageModelChatInformation(
@@ -136,7 +163,7 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
       return [];
     }
 
-    const { discovered, errors } = await discoverModels(config, token);
+    const { discovered, errors } = await discoverModels(config, token, !options.silent);
     const models = discovered.map((entry) => toChatInformation(entry, config));
     this.contextWindows = new Map(discovered.map((entry) => [modelKey(entry), entry.window.numCtx]));
 
@@ -159,7 +186,7 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider {
     token: vscode.CancellationToken
   ): Promise<void> {
     const config = getConfig();
-    const backend = getBackendForModel(model);
+    const backend = await getBackendForModel(model);
     const usable = getUsableTools(model, options.tools);
     const tools = applyToolFilter(usable, config.diagnosticToolFilter);
     const contextTokens = this.contextWindows.get(model.id);
@@ -337,32 +364,96 @@ function getConfig(): ProviderConfig {
     lmStudio: {
       enabled: config.get<boolean>('lmStudio.enabled', true),
       baseUrl: config.get<string>('lmStudio.baseUrl', 'http://127.0.0.1:1234'),
-      apiKey: config.get<string>('lmStudio.apiKey', 'lm-studio'),
       models: config.get<string[]>('lmStudio.models', []),
       toolCallingModels: config.get<string[]>('lmStudio.toolCallingModels', [])
     }
   };
 }
 
-function getBackendForModel(model: vscode.LanguageModelChatInformation): BackendConfig {
+async function getBackendForModel(model: vscode.LanguageModelChatInformation): Promise<BackendConfig> {
   const config = getConfig();
   const [provider, ...rest] = model.id.split('::');
   const modelId = rest.join('::');
 
   if (provider === 'ollama') {
-    return {
-      provider,
-      modelId,
-      baseUrl: trimTrailingSlash(config.ollama.baseUrl)
-    };
+    return { provider, modelId, baseUrl: await endpointFor('ollama', config, true) };
   }
 
   return {
     provider: 'lmstudio',
     modelId,
-    baseUrl: trimTrailingSlash(config.lmStudio.baseUrl),
-    apiKey: config.lmStudio.apiKey
+    baseUrl: await endpointFor('lmstudio', config, true),
+    apiKey: await getLmStudioApiKey()
   };
+}
+
+/**
+ * Validates the configured endpoint and, for anything not on this machine,
+ * requires the user's one-time approval before prompts or code are sent there.
+ */
+async function endpointFor(provider: ProviderName, config: ProviderConfig, interactive: boolean): Promise<string> {
+  const label = provider === 'ollama' ? 'Ollama' : 'LM Studio';
+  const setting = `${CONFIG_SECTION}.${provider === 'ollama' ? 'ollama' : 'lmStudio'}.baseUrl`;
+  const endpoint = validateEndpoint(provider === 'ollama' ? config.ollama.baseUrl : config.lmStudio.baseUrl);
+  const approved = extensionContext?.globalState.get<string[]>(APPROVED_ORIGINS_KEY, []) ?? [];
+  if (!needsConsent(endpoint, approved)) {
+    return endpoint.baseUrl;
+  }
+  if (!interactive) {
+    throw new Error(`${label} endpoint ${endpoint.origin} is not on this machine and has not been approved yet. Open the model picker or run Refresh Models to review it.`);
+  }
+  const where = endpoint.kind === 'private' ? 'a device on your local network' : 'a server outside your network';
+  const choice = await vscode.window.showWarningMessage(
+    `Allow BBA LocalLLM Bridge to send prompts and code to ${endpoint.origin}?`,
+    {
+      modal: true,
+      detail: `${label} is configured (${setting}) to use ${where}. Your chat messages, attached files and tool results will be sent there. Only allow servers you control.`
+    },
+    'Allow'
+  );
+  if (choice !== 'Allow') {
+    throw new Error(`${label} endpoint ${endpoint.origin} was not approved, so nothing was sent.`);
+  }
+  await extensionContext?.globalState.update(APPROVED_ORIGINS_KEY, [...approved, endpoint.origin]);
+  return endpoint.baseUrl;
+}
+
+async function getLmStudioApiKey(): Promise<string> {
+  const stored = await extensionContext?.secrets.get(LMSTUDIO_API_KEY_SECRET);
+  return stored || DEFAULT_LMSTUDIO_API_KEY;
+}
+
+/** Moves a real API key out of plain-text settings into SecretStorage (one time). */
+async function migrateLmStudioApiKey(context: vscode.ExtensionContext): Promise<void> {
+  const inspected = vscode.workspace.getConfiguration(CONFIG_SECTION).inspect<string>('lmStudio.apiKey');
+  const value = inspected?.globalValue;
+  if (!value || value === DEFAULT_LMSTUDIO_API_KEY) {
+    return;
+  }
+  await context.secrets.store(LMSTUDIO_API_KEY_SECRET, value);
+  await vscode.workspace.getConfiguration(CONFIG_SECTION).update('lmStudio.apiKey', undefined, vscode.ConfigurationTarget.Global);
+  void vscode.window.showInformationMessage(
+    'BBA LocalLLM Bridge moved your LM Studio API key from settings into VS Code secret storage. Use "Set LM Studio API Key" to change it.'
+  );
+}
+
+async function setLmStudioApiKey(provider: LocalLlmChatProvider): Promise<void> {
+  const value = await vscode.window.showInputBox({
+    title: 'LM Studio API key',
+    prompt: 'Stored in VS Code secret storage, not in settings. Leave empty to remove it.',
+    password: true,
+    ignoreFocusOut: true
+  });
+  if (value === undefined) {
+    return;
+  }
+  if (value) {
+    await extensionContext?.secrets.store(LMSTUDIO_API_KEY_SECRET, value);
+  } else {
+    await extensionContext?.secrets.delete(LMSTUDIO_API_KEY_SECRET);
+  }
+  provider.clearCache();
+  await vscode.window.showInformationMessage(value ? 'LM Studio API key saved.' : 'LM Studio API key removed.');
 }
 
 function modelKey(entry: { provider: ProviderName; modelId: string }): string {
@@ -371,7 +462,7 @@ function modelKey(entry: { provider: ProviderName; modelId: string }): string {
 
 function toChatInformation(entry: DiscoveredModel, config: ProviderConfig): vscode.LanguageModelChatInformation {
   const isOllama = entry.provider === 'ollama';
-  const baseUrl = trimTrailingSlash(isOllama ? config.ollama.baseUrl : config.lmStudio.baseUrl);
+  const baseUrl = safeOrigin(isOllama ? config.ollama.baseUrl : config.lmStudio.baseUrl);
   return {
     id: modelKey(entry),
     name: entry.modelId,
@@ -390,14 +481,15 @@ function toChatInformation(entry: DiscoveredModel, config: ProviderConfig): vsco
 
 async function discoverModels(
   config: ProviderConfig,
-  token: vscode.CancellationToken
+  token: vscode.CancellationToken,
+  interactive: boolean
 ): Promise<{ discovered: DiscoveredModel[]; errors: string[] }> {
   const tasks: Promise<DiscoveredModel[]>[] = [];
   if (config.ollama.enabled) {
-    tasks.push(discoverOllamaModels(config, token));
+    tasks.push(endpointFor('ollama', config, interactive).then((baseUrl) => discoverOllamaModels(config, baseUrl, token)));
   }
   if (config.lmStudio.enabled) {
-    tasks.push(discoverLmStudioModels(config, token));
+    tasks.push(endpointFor('lmstudio', config, interactive).then((baseUrl) => discoverLmStudioModels(config, baseUrl, token)));
   }
   const results = await Promise.allSettled(tasks);
   const discovered: DiscoveredModel[] = [];
@@ -414,8 +506,7 @@ async function discoverModels(
 
 const ollamaShowCache = new Map<string, ModelMetadata>();
 
-async function discoverOllamaModels(config: ProviderConfig, token: vscode.CancellationToken): Promise<DiscoveredModel[]> {
-  const baseUrl = trimTrailingSlash(config.ollama.baseUrl);
+async function discoverOllamaModels(config: ProviderConfig, baseUrl: string, token: vscode.CancellationToken): Promise<DiscoveredModel[]> {
   const response = await fetchJson<OllamaTagResponse>(`${baseUrl}/api/tags`, {
     method: 'GET',
     timeoutMs: config.requestTimeoutMs,
@@ -475,9 +566,8 @@ async function getOllamaMetadata(
   }
 }
 
-async function discoverLmStudioModels(config: ProviderConfig, token: vscode.CancellationToken): Promise<DiscoveredModel[]> {
-  const baseUrl = trimTrailingSlash(config.lmStudio.baseUrl);
-  const headers = { Authorization: `Bearer ${config.lmStudio.apiKey}` };
+async function discoverLmStudioModels(config: ProviderConfig, baseUrl: string, token: vscode.CancellationToken): Promise<DiscoveredModel[]> {
+  const headers = { Authorization: `Bearer ${await getLmStudioApiKey()}` };
   let models: LmStudioModel[] | undefined;
   let lastError: unknown;
   // Prefer LM Studio's native REST API (tool support + context length), then fall back.
@@ -586,7 +676,7 @@ async function inspectToolSupport(provider: LocalLlmChatProvider): Promise<void>
   const cancellation = new vscode.CancellationTokenSource();
   let diagnostics: DiscoveredModel[];
   try {
-    diagnostics = (await discoverModels(getConfig(), cancellation.token)).discovered;
+    diagnostics = (await discoverModels(getConfig(), cancellation.token, true)).discovered;
   } finally {
     cancellation.dispose();
   }
@@ -694,7 +784,11 @@ function sanitizeVersion(value: string | number): string {
   return String(value).replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64) || 'local';
 }
 
-function trimTrailingSlash(value: string): string {
-  return String(value || '').replace(/\/+$/, '');
+function safeOrigin(value: string): string {
+  try {
+    return validateEndpoint(value).baseUrl;
+  } catch {
+    return 'invalid endpoint';
+  }
 }
 
