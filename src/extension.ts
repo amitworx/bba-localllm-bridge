@@ -12,6 +12,21 @@ import {
   planContextWindow,
   resolveToolSupport
 } from './protocol/metadata';
+import {
+  ServerProfile,
+  decodeModelKey,
+  encodeModelKey,
+  parseLlamaCppProps,
+  parseOpenAiModelList,
+  parseServerProfiles,
+  planServerContext,
+  profileIdFor,
+  serverKindLabel,
+  nextHiddenModels,
+  addServerEntry,
+  removeServerEntry,
+  displayModelName
+} from './protocol/servers';
 
 const PROVIDER_ID = 'bba-local-llm-bridge';
 const CONFIG_SECTION = 'bbaLocalLlmBridge';
@@ -31,6 +46,9 @@ function writeDiagnostic(entry: object): void {
 }
 
 type ProviderName = 'ollama' | 'lmstudio';
+/** 'ollama', 'lmstudio' or 'server:<profile id>'. */
+type SourceKey = string;
+const SERVER_PREFIX = 'server:';
 
 interface ProviderConfig {
   defaultProvider: ProviderName;
@@ -50,17 +68,25 @@ interface ProviderConfig {
     models: string[];
     toolCallingModels: string[];
   };
+  servers: ServerProfile[];
+  serverErrors: string[];
+  hiddenModels: string[];
 }
 
 interface BackendConfig {
-  provider: ProviderName;
+  /** Wire protocol: Ollama's native API or the OpenAI-compatible one. */
+  api: 'ollama' | 'openai';
+  source: SourceKey;
   modelId: string;
   baseUrl: string;
   apiKey?: string;
 }
 
 interface DiscoveredModel {
-  provider: ProviderName;
+  source: SourceKey;
+  sourceLabel: string;
+  /** Server origin, shown in the model tooltip. */
+  origin: string;
   modelId: string;
   version: string;
   toolSupport: { supported: boolean; reason: string };
@@ -117,6 +143,10 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('bbaLocalLlmBridge.inspectToolSupport', async () => {
       await inspectToolSupport(provider);
     }),
+    vscode.commands.registerCommand('bbaLocalLlmBridge.manageModels', () => manageModels(provider)),
+    vscode.commands.registerCommand('bbaLocalLlmBridge.addServer', () => addServer(provider)),
+    vscode.commands.registerCommand('bbaLocalLlmBridge.removeServer', () => removeServer(provider)),
+    vscode.commands.registerCommand('bbaLocalLlmBridge.setServerApiKey', () => setServerApiKey(provider)),
     vscode.commands.registerCommand('bbaLocalLlmBridge.configureChatVisibility', async () => {
       await configureChatVisibility(provider);
     })
@@ -154,18 +184,26 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.D
       return this.modelCache;
     }
 
-    if (!config.ollama.enabled && !config.lmStudio.enabled) {
+    if (!options.silent && config.serverErrors.length) {
+      void vscode.window.showWarningMessage(
+        `BBA LocalLLM Bridge skipped invalid entries in the servers setting: ${config.serverErrors.join(' | ')}`
+      );
+    }
+
+    if (!config.ollama.enabled && !config.lmStudio.enabled && !config.servers.some((server) => server.enabled)) {
       if (!options.silent) {
         void vscode.window.showWarningMessage(
-          'BBA LocalLLM Bridge is enabled, but both Ollama and LM Studio are turned off in settings.'
+          'BBA LocalLLM Bridge is enabled, but Ollama, LM Studio and all custom servers are turned off in settings.'
         );
       }
       return [];
     }
 
     const { discovered, errors } = await discoverModels(config, token, !options.silent);
-    const models = discovered.map((entry) => toChatInformation(entry, config));
-    this.contextWindows = new Map(discovered.map((entry) => [modelKey(entry), entry.window.numCtx]));
+    const hidden = new Set(config.hiddenModels);
+    const visible = discovered.filter((entry) => !hidden.has(modelKey(entry)));
+    const models = visible.map((entry) => toChatInformation(entry));
+    this.contextWindows = new Map(visible.map((entry) => [modelKey(entry), entry.window.numCtx]));
 
     if (!models.length && !options.silent && errors.length) {
       void vscode.window.showWarningMessage(
@@ -203,7 +241,7 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.D
       messages: toNeutralMessages(messages),
       tools: tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })),
       toolMode: options.toolMode === vscode.LanguageModelChatToolMode.Required ? 'required' : 'auto',
-      numCtx: backend.provider === 'ollama' ? contextTokens ?? config.ollama.contextLength : undefined,
+      numCtx: backend.api === 'ollama' ? contextTokens ?? config.ollama.contextLength : undefined,
       timeoutMs: config.requestTimeoutMs,
       signal: abort.signal
     };
@@ -216,7 +254,7 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.D
       requestId,
       event: 'request',
       ...describeRequest({
-        provider: backend.provider,
+        provider: backend.source,
         modelId: backend.modelId,
         messages: request.messages,
         offeredToolCount: options.tools?.length ?? 0,
@@ -237,7 +275,7 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.D
       }
     };
     try {
-      if (backend.provider === 'ollama') {
+      if (backend.api === 'ollama') {
         await runOllamaChat(request, sink);
       } else {
         await runOpenAiChat(request, sink);
@@ -276,6 +314,22 @@ async function manageProvider(): Promise<void> {
   const action = await vscode.window.showQuickPick(
     [
       {
+        label: 'Manage models',
+        detail: 'See every model from every server, with tools, context and status; choose which appear in the picker.'
+      },
+      {
+        label: 'Add server',
+        detail: 'Add a llama.cpp or other OpenAI-compatible server.'
+      },
+      {
+        label: 'Remove server',
+        detail: 'Remove a custom server and its stored API key.'
+      },
+      {
+        label: 'Set server API key',
+        detail: 'Store an API key for a custom server in VS Code secret storage.'
+      },
+      {
         label: 'Open Settings',
         detail: 'Edit BBA LocalLLM Bridge endpoints and model allowlists.'
       },
@@ -300,6 +354,17 @@ async function manageProvider(): Promise<void> {
   );
 
   if (!action) {
+    return;
+  }
+
+  const commandFor: Record<string, string> = {
+    'Manage models': 'bbaLocalLlmBridge.manageModels',
+    'Add server': 'bbaLocalLlmBridge.addServer',
+    'Remove server': 'bbaLocalLlmBridge.removeServer',
+    'Set server API key': 'bbaLocalLlmBridge.setServerApiKey'
+  };
+  if (commandFor[action.label]) {
+    await vscode.commands.executeCommand(commandFor[action.label]);
     return;
   }
 
@@ -366,35 +431,77 @@ function getConfig(): ProviderConfig {
       baseUrl: config.get<string>('lmStudio.baseUrl', 'http://127.0.0.1:1234'),
       models: config.get<string[]>('lmStudio.models', []),
       toolCallingModels: config.get<string[]>('lmStudio.toolCallingModels', [])
-    }
+    },
+    ...serverSettings(config.get<unknown>('servers', [])),
+    hiddenModels: config.get<string[]>('hiddenModels', [])
   };
+}
+
+function serverSettings(raw: unknown): { servers: ServerProfile[]; serverErrors: string[] } {
+  const { profiles, errors } = parseServerProfiles(raw);
+  return { servers: profiles, serverErrors: errors };
+}
+
+function serverFor(config: ProviderConfig, source: SourceKey): ServerProfile | undefined {
+  return source.startsWith(SERVER_PREFIX)
+    ? config.servers.find((server) => server.id === source.slice(SERVER_PREFIX.length))
+    : undefined;
 }
 
 async function getBackendForModel(model: vscode.LanguageModelChatInformation): Promise<BackendConfig> {
   const config = getConfig();
-  const [provider, ...rest] = model.id.split('::');
-  const modelId = rest.join('::');
+  const { source, modelId } = decodeModelKey(model.id);
 
-  if (provider === 'ollama') {
-    return { provider, modelId, baseUrl: await endpointFor('ollama', config, true) };
+  if (source === 'ollama') {
+    return { api: 'ollama', source, modelId, baseUrl: await endpointFor(ollamaEndpoint(config), true) };
   }
-
+  if (source === 'lmstudio') {
+    return {
+      api: 'openai',
+      source,
+      modelId,
+      baseUrl: await endpointFor(lmStudioEndpoint(config), true),
+      apiKey: await getLmStudioApiKey()
+    };
+  }
+  const server = serverFor(config, source);
+  if (!server || !server.enabled) {
+    throw new Error(`The server for model "${modelId}" is no longer configured or is disabled. Pick another model.`);
+  }
   return {
-    provider: 'lmstudio',
+    api: 'openai',
+    source,
     modelId,
-    baseUrl: await endpointFor('lmstudio', config, true),
-    apiKey: await getLmStudioApiKey()
+    baseUrl: await endpointFor(serverEndpoint(server), true),
+    apiKey: await getServerApiKey(server)
   };
+}
+
+interface EndpointSetting {
+  label: string;
+  setting: string;
+  url: string;
+}
+
+function ollamaEndpoint(config: ProviderConfig): EndpointSetting {
+  return { label: 'Ollama', setting: `${CONFIG_SECTION}.ollama.baseUrl`, url: config.ollama.baseUrl };
+}
+
+function lmStudioEndpoint(config: ProviderConfig): EndpointSetting {
+  return { label: 'LM Studio', setting: `${CONFIG_SECTION}.lmStudio.baseUrl`, url: config.lmStudio.baseUrl };
+}
+
+function serverEndpoint(server: ServerProfile): EndpointSetting {
+  return { label: `Server "${server.name}"`, setting: `${CONFIG_SECTION}.servers`, url: server.baseUrl };
 }
 
 /**
  * Validates the configured endpoint and, for anything not on this machine,
  * requires the user's one-time approval before prompts or code are sent there.
  */
-async function endpointFor(provider: ProviderName, config: ProviderConfig, interactive: boolean): Promise<string> {
-  const label = provider === 'ollama' ? 'Ollama' : 'LM Studio';
-  const setting = `${CONFIG_SECTION}.${provider === 'ollama' ? 'ollama' : 'lmStudio'}.baseUrl`;
-  const endpoint = validateEndpoint(provider === 'ollama' ? config.ollama.baseUrl : config.lmStudio.baseUrl);
+async function endpointFor(target: EndpointSetting, interactive: boolean): Promise<string> {
+  const { label, setting } = target;
+  const endpoint = validateEndpoint(target.url);
   const approved = extensionContext?.globalState.get<string[]>(APPROVED_ORIGINS_KEY, []) ?? [];
   if (!needsConsent(endpoint, approved)) {
     return endpoint.baseUrl;
@@ -456,22 +563,28 @@ async function setLmStudioApiKey(provider: LocalLlmChatProvider): Promise<void> 
   await vscode.window.showInformationMessage(value ? 'LM Studio API key saved.' : 'LM Studio API key removed.');
 }
 
-function modelKey(entry: { provider: ProviderName; modelId: string }): string {
-  return `${entry.provider}::${entry.modelId}`;
+function serverSecretKey(server: ServerProfile): string {
+  return `bbaLocalLlmBridge.server.${server.id}.apiKey`;
 }
 
-function toChatInformation(entry: DiscoveredModel, config: ProviderConfig): vscode.LanguageModelChatInformation {
-  const isOllama = entry.provider === 'ollama';
-  const baseUrl = safeOrigin(isOllama ? config.ollama.baseUrl : config.lmStudio.baseUrl);
+async function getServerApiKey(server: ServerProfile): Promise<string | undefined> {
+  return (await extensionContext?.secrets.get(serverSecretKey(server))) || undefined;
+}
+
+function modelKey(entry: { source: SourceKey; modelId: string }): string {
+  return encodeModelKey(entry.source, entry.modelId);
+}
+
+function toChatInformation(entry: DiscoveredModel): vscode.LanguageModelChatInformation {
   return {
     id: modelKey(entry),
-    name: entry.modelId,
+    name: displayModelName(entry.modelId),
     family: guessFamily(entry.modelId),
     version: entry.version,
     maxInputTokens: entry.window.maxInputTokens,
     maxOutputTokens: entry.window.maxOutputTokens,
-    tooltip: `${isOllama ? 'Ollama' : 'LM Studio'} (${baseUrl}), context ${entry.window.numCtx} tokens`,
-    detail: isOllama ? 'Local Ollama model' : 'Local LM Studio model',
+    tooltip: `${entry.sourceLabel} (${entry.origin}), context ${entry.window.numCtx} tokens`,
+    detail: entry.sourceLabel,
     capabilities: {
       imageInput: false,
       toolCalling: entry.toolSupport.supported
@@ -479,29 +592,114 @@ function toChatInformation(entry: DiscoveredModel, config: ProviderConfig): vsco
   };
 }
 
+interface SourceStatus {
+  source: SourceKey;
+  label: string;
+  origin: string;
+  modelCount: number;
+  error?: string;
+}
+
 async function discoverModels(
   config: ProviderConfig,
   token: vscode.CancellationToken,
   interactive: boolean
-): Promise<{ discovered: DiscoveredModel[]; errors: string[] }> {
-  const tasks: Promise<DiscoveredModel[]>[] = [];
+): Promise<{ discovered: DiscoveredModel[]; errors: string[]; statuses: SourceStatus[] }> {
+  const tasks: Array<{ source: SourceKey; label: string; url: string; run: Promise<DiscoveredModel[]> }> = [];
   if (config.ollama.enabled) {
-    tasks.push(endpointFor('ollama', config, interactive).then((baseUrl) => discoverOllamaModels(config, baseUrl, token)));
+    const target = ollamaEndpoint(config);
+    tasks.push({
+      source: 'ollama',
+      label: 'Ollama',
+      url: target.url,
+      run: endpointFor(target, interactive).then((baseUrl) => discoverOllamaModels(config, baseUrl, token))
+    });
   }
   if (config.lmStudio.enabled) {
-    tasks.push(endpointFor('lmstudio', config, interactive).then((baseUrl) => discoverLmStudioModels(config, baseUrl, token)));
+    const target = lmStudioEndpoint(config);
+    tasks.push({
+      source: 'lmstudio',
+      label: 'LM Studio',
+      url: target.url,
+      run: endpointFor(target, interactive).then((baseUrl) => discoverLmStudioModels(config, baseUrl, token))
+    });
   }
-  const results = await Promise.allSettled(tasks);
+  for (const server of config.servers.filter((entry) => entry.enabled)) {
+    tasks.push({
+      source: `${SERVER_PREFIX}${server.id}`,
+      label: `${server.name} (${serverKindLabel(server.kind)})`,
+      url: server.baseUrl,
+      run: endpointFor(serverEndpoint(server), interactive).then((baseUrl) => discoverServerModels(config, server, baseUrl, token))
+    });
+  }
+  const results = await Promise.allSettled(tasks.map((task) => task.run));
   const discovered: DiscoveredModel[] = [];
   const errors: string[] = [];
-  for (const result of results) {
+  const statuses: SourceStatus[] = [];
+  results.forEach((result, index) => {
+    const task = tasks[index];
+    const status: SourceStatus = { source: task.source, label: task.label, origin: safeOrigin(task.url), modelCount: 0 };
     if (result.status === 'fulfilled') {
       discovered.push(...result.value);
+      status.modelCount = result.value.length;
     } else {
-      errors.push(String(result.reason instanceof Error ? result.reason.message : result.reason));
+      status.error = String(result.reason instanceof Error ? result.reason.message : result.reason);
+      errors.push(`${task.label}: ${status.error}`);
     }
+    statuses.push(status);
+  });
+  return { discovered, errors, statuses };
+}
+
+async function discoverServerModels(
+  config: ProviderConfig,
+  server: ServerProfile,
+  baseUrl: string,
+  token: vscode.CancellationToken
+): Promise<DiscoveredModel[]> {
+  const apiKey = await getServerApiKey(server);
+  const headers: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
+  const listed = parseOpenAiModelList(
+    await fetchJson<unknown>(`${baseUrl}/v1/models`, { method: 'GET', headers, timeoutMs: config.requestTimeoutMs, token })
+  );
+  // llama-server reports the context it was started with and whether its chat
+  // template handles tools. Older builds or other servers may not have /props.
+  let props: ModelMetadata | undefined;
+  if (server.kind === 'llamacpp') {
+    props = await fetchJson<unknown>(`${baseUrl}/props`, { method: 'GET', headers, timeoutMs: config.requestTimeoutMs, token })
+      .then(parseLlamaCppProps)
+      .catch(() => undefined);
   }
-  return { discovered, errors };
+  const allowed = new Set(server.models);
+  const source = `${SERVER_PREFIX}${server.id}`;
+  const sourceLabel = `${server.name} (${serverKindLabel(server.kind)})`;
+  // A single-model llama-server's /props describes that model; with several
+  // models (router mode) it does not, so it only applies when one is listed.
+  const runtime = listed.length === 1 ? props : undefined;
+  return listed
+    .filter((entry) => !allowed.size || allowed.has(entry.id))
+    .map((entry) => {
+      const numCtx = planServerContext({
+        configured: server.contextLength,
+        runtime: entry.runtimeContextLength ?? runtime?.contextLength,
+        trained: entry.contextLength
+      });
+      return {
+        source,
+        sourceLabel,
+        origin: safeOrigin(server.baseUrl),
+        modelId: entry.id,
+        version: 'local',
+        toolSupport: resolveToolSupport({
+          modelId: entry.id,
+          allowlist: server.toolCallingModels,
+          metadata: runtime?.toolCalling,
+          visibilityMode: config.chatModelVisibility
+        }),
+        vision: runtime?.vision ?? false,
+        window: planContextWindow({ modelContextLength: numCtx, configured: numCtx })
+      };
+    });
 }
 
 const ollamaShowCache = new Map<string, ModelMetadata>();
@@ -522,7 +720,9 @@ async function discoverOllamaModels(config: ProviderConfig, baseUrl: string, tok
     models.map(async (entry) => {
       const metadata = await getOllamaMetadata(baseUrl, entry.name, entry.digest, config, token);
       return {
-        provider: 'ollama' as const,
+        source: 'ollama',
+        sourceLabel: 'Ollama',
+        origin: safeOrigin(baseUrl),
         modelId: entry.name,
         version: sanitizeVersion(entry.modified_at || entry.digest || 'local'),
         toolSupport: resolveToolSupport({
@@ -595,7 +795,9 @@ async function discoverLmStudioModels(config: ProviderConfig, baseUrl: string, t
   return models
     .filter((entry) => !configured.size || configured.has(entry.id))
     .map((entry) => ({
-      provider: 'lmstudio' as const,
+      source: 'lmstudio',
+      sourceLabel: 'LM Studio',
+      origin: safeOrigin(baseUrl),
       modelId: entry.id,
       version: 'local',
       toolSupport: resolveToolSupport({
@@ -671,26 +873,42 @@ function getUsableTools(
   return tools;
 }
 
-async function inspectToolSupport(provider: LocalLlmChatProvider): Promise<void> {
+async function discoverForCommand(provider: LocalLlmChatProvider): Promise<{ discovered: DiscoveredModel[]; statuses: SourceStatus[] }> {
   provider.clearCache();
   const cancellation = new vscode.CancellationTokenSource();
-  let diagnostics: DiscoveredModel[];
   try {
-    diagnostics = (await discoverModels(getConfig(), cancellation.token, true)).discovered;
+    return await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: 'BBA LocalLLM Bridge: discovering models' },
+      () => discoverModels(getConfig(), cancellation.token, true)
+    );
   } finally {
     cancellation.dispose();
   }
+}
+
+function describeModel(item: DiscoveredModel): string {
+  return [
+    item.toolSupport.supported ? 'tools' : 'no tools',
+    `context ${item.window.numCtx}`,
+    item.vision ? 'vision' : undefined
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+async function inspectToolSupport(provider: LocalLlmChatProvider): Promise<void> {
+  const { discovered: diagnostics } = await discoverForCommand(provider);
 
   if (!diagnostics.length) {
     await vscode.window.showWarningMessage(
-      'BBA LocalLLM Bridge could not discover any models to inspect. Make sure Ollama or LM Studio is running.'
+      'BBA LocalLLM Bridge could not discover any models to inspect. Make sure Ollama, LM Studio or your custom server is running.'
     );
     return;
   }
 
   const picked = await vscode.window.showQuickPick(
     diagnostics.map((item) => ({
-      label: `${item.provider === 'ollama' ? 'Ollama' : 'LM Studio'}: ${item.modelId}`,
+      label: `${item.sourceLabel}: ${item.modelId}`,
       description: `${item.toolSupport.supported ? 'Tool calling: supported' : 'Tool calling: not advertised'} · context ${item.window.numCtx}`,
       detail: item.toolSupport.reason,
       item
@@ -705,8 +923,147 @@ async function inspectToolSupport(provider: LocalLlmChatProvider): Promise<void>
   }
 
   await vscode.window.showInformationMessage(
-    `${picked.item.modelId} (${picked.item.provider}) ${picked.item.toolSupport.supported ? 'supports' : 'does not advertise'} tool calling. ${picked.item.toolSupport.reason} Context window: ${picked.item.window.numCtx} tokens.`
+    `${picked.item.modelId} (${picked.item.sourceLabel}) ${picked.item.toolSupport.supported ? 'supports' : 'does not advertise'} tool calling. ${picked.item.toolSupport.reason} Context window: ${picked.item.window.numCtx} tokens.`
   );
+}
+
+type ModelPickItem = vscode.QuickPickItem & { key?: string };
+
+/** One list of every model from every server: tick to show it in the chat model picker. */
+async function manageModels(provider: LocalLlmChatProvider): Promise<void> {
+  const { discovered, statuses } = await discoverForCommand(provider);
+  const config = getConfig();
+  const hidden = new Set(config.hiddenModels);
+  const items: ModelPickItem[] = [];
+  for (const status of statuses) {
+    const state = status.error ? `unavailable: ${status.error}` : `${status.modelCount} model${status.modelCount === 1 ? '' : 's'}`;
+    items.push({ label: `${status.label} · ${status.origin} · ${state}`, kind: vscode.QuickPickItemKind.Separator });
+    for (const item of discovered.filter((entry) => entry.source === status.source)) {
+      const key = modelKey(item);
+      items.push({ label: item.modelId, description: describeModel(item), detail: item.toolSupport.reason, picked: !hidden.has(key), key });
+    }
+  }
+  if (!discovered.length) {
+    const problems = statuses.map((status) => `${status.label}: ${status.error ?? 'no models'}`).join(' | ');
+    await vscode.window.showWarningMessage(`BBA LocalLLM Bridge found no models. ${problems || 'No server is enabled.'}`);
+    return;
+  }
+  const picked = await vscode.window.showQuickPick(items, {
+    canPickMany: true,
+    title: 'BBA LocalLLM Bridge models',
+    placeHolder: 'Ticked models appear in the chat model picker. Untick to hide.'
+  });
+  if (!picked) {
+    return;
+  }
+  const next = nextHiddenModels({
+    previous: config.hiddenModels,
+    listed: discovered.map(modelKey),
+    picked: picked.flatMap((item) => (item.key ? [item.key] : []))
+  });
+  await vscode.workspace.getConfiguration(CONFIG_SECTION).update('hiddenModels', next, vscode.ConfigurationTarget.Global);
+  provider.clearCache();
+  const shown = discovered.length - next.filter((key) => discovered.some((item) => modelKey(item) === key)).length;
+  await vscode.window.showInformationMessage(`BBA LocalLLM Bridge: ${shown} of ${discovered.length} models shown in the model picker.`);
+}
+
+async function addServer(provider: LocalLlmChatProvider): Promise<void> {
+  const type = await vscode.window.showQuickPick(
+    [
+      { label: 'llama.cpp', detail: 'llama-server (default http://127.0.0.1:8080). Reads context and tool support from /props.', value: 'llama.cpp', url: 'http://127.0.0.1:8080' },
+      { label: 'OpenAI-compatible', detail: 'Any server with /v1/models and /v1/chat/completions: vLLM, LocalAI, Jan, KoboldCpp, text-generation-webui and others.', value: 'openai-compatible', url: 'http://127.0.0.1:8000' }
+    ],
+    { title: 'Add a model server', placeHolder: 'Server type' }
+  );
+  if (!type) {
+    return;
+  }
+  const name = await vscode.window.showInputBox({
+    title: 'Add a model server',
+    prompt: 'A name for this server, shown in the model picker',
+    value: type.value === 'llama.cpp' ? 'llama.cpp' : 'My server',
+    validateInput: (value) => (profileIdFor(value) ? undefined : 'Use at least one letter or digit.')
+  });
+  if (!name) {
+    return;
+  }
+  const raw = vscode.workspace.getConfiguration(CONFIG_SECTION).inspect<unknown>('servers')?.globalValue;
+  const baseUrl = await vscode.window.showInputBox({
+    title: 'Add a model server',
+    prompt: 'Base URL of the server (with or without /v1)',
+    value: type.url,
+    validateInput: (value) => {
+      try {
+        addServerEntry(raw, { name, type: type.value, baseUrl: value });
+        return undefined;
+      } catch (error) {
+        return error instanceof Error ? error.message : String(error);
+      }
+    }
+  });
+  if (!baseUrl) {
+    return;
+  }
+  const next = addServerEntry(raw, { name, type: type.value, baseUrl });
+  await vscode.workspace.getConfiguration(CONFIG_SECTION).update('servers', next, vscode.ConfigurationTarget.Global);
+  provider.clearCache();
+  const action = await vscode.window.showInformationMessage(
+    `Added ${name}. Its models appear in the model picker once the server is running. If it needs an API key, set one now.`,
+    'Set API Key'
+  );
+  if (action === 'Set API Key') {
+    await setServerApiKey(provider, profileIdFor(name));
+  }
+}
+
+async function pickServer(placeHolder: string): Promise<ServerProfile | undefined> {
+  const { servers } = getConfig();
+  if (!servers.length) {
+    await vscode.window.showInformationMessage('No custom servers are configured. Use "BBA LocalLLM Bridge: Add Server" first.');
+    return undefined;
+  }
+  const picked = await vscode.window.showQuickPick(
+    servers.map((server) => ({ label: server.name, description: `${serverKindLabel(server.kind)} · ${server.baseUrl}`, server })),
+    { placeHolder }
+  );
+  return picked?.server;
+}
+
+async function removeServer(provider: LocalLlmChatProvider): Promise<void> {
+  const server = await pickServer('Remove which server?');
+  if (!server) {
+    return;
+  }
+  const raw = vscode.workspace.getConfiguration(CONFIG_SECTION).inspect<unknown>('servers')?.globalValue;
+  await vscode.workspace
+    .getConfiguration(CONFIG_SECTION)
+    .update('servers', removeServerEntry(raw, server.id), vscode.ConfigurationTarget.Global);
+  await extensionContext?.secrets.delete(serverSecretKey(server));
+  provider.clearCache();
+  await vscode.window.showInformationMessage(`Removed ${server.name} and its stored API key.`);
+}
+
+async function setServerApiKey(provider: LocalLlmChatProvider, serverId?: string): Promise<void> {
+  const server = serverId ? getConfig().servers.find((entry) => entry.id === serverId) : await pickServer('Set the API key for which server?');
+  if (!server) {
+    return;
+  }
+  const value = await vscode.window.showInputBox({
+    title: `API key for ${server.name}`,
+    prompt: 'Stored in VS Code secret storage, not in settings. Leave empty to remove it.',
+    password: true,
+    ignoreFocusOut: true
+  });
+  if (value === undefined) {
+    return;
+  }
+  if (value) {
+    await extensionContext?.secrets.store(serverSecretKey(server), value);
+  } else {
+    await extensionContext?.secrets.delete(serverSecretKey(server));
+  }
+  provider.clearCache();
+  await vscode.window.showInformationMessage(value ? `API key for ${server.name} saved.` : `API key for ${server.name} removed.`);
 }
 
 async function fetchJson<T>(url: string, options: FetchOptions): Promise<T> {

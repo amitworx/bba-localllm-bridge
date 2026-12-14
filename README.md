@@ -1,6 +1,6 @@
 # BBA LocalLLM Bridge
 
-Expose local models from Ollama or LM Studio in the VS Code chat model picker.
+Use local models from Ollama, LM Studio, llama.cpp or any OpenAI-compatible server in VS Code chat and Agent mode.
 
 ## What this extension does
 
@@ -8,6 +8,7 @@ This extension registers a `LanguageModelChatProvider` named **BBA LocalLLM Brid
 
 - discovers models from `Ollama` via `/api/tags`
 - discovers models from `LM Studio` via `/v1/models`
+- discovers models from any servers you add: `llama.cpp` (`llama-server`) or another OpenAI-compatible server, via `/v1/models`
 - publishes those models into the chat model picker
 - forwards chat requests to the selected local model with streaming responses
 
@@ -20,7 +21,7 @@ It currently:
 - reads tool support and context length from Ollama (`/api/show`) and LM Studio (`/api/v1/models`)
 - sends a proper context window (`num_ctx`) to Ollama so large agent prompts are not truncated
 - converts tool calls that a model writes as text (`<tool_call>` JSON, Qwen3-Coder XML, Mistral `[TOOL_CALLS]`, bare JSON) into real tool calls
-- lets you restrict which models appear with settings
+- lets you choose which models appear, across every server, with `Manage Models`
 - uses naive token counting for VS Code budgeting
 
 It does not yet:
@@ -43,6 +44,8 @@ Important settings:
 - `bbaLocalLlmBridge.lmStudio.baseUrl`
 - `bbaLocalLlmBridge.lmStudio.models`
 - `bbaLocalLlmBridge.lmStudio.toolCallingModels`
+- `bbaLocalLlmBridge.servers` (llama.cpp and other OpenAI-compatible servers)
+- `bbaLocalLlmBridge.hiddenModels` (edited by `Manage Models`)
 
 ## Quick Start
 
@@ -109,9 +112,31 @@ Models verified with the end-to-end test (`npm run e2e`: read a buggy file, fix 
 
 In LM Studio, prefer models marked as trained for tool use. Others still work through LM Studio's default tool format and this extension's text fallback parser, but less reliably.
 
+## More servers: llama.cpp and OpenAI-compatible
+
+Besides Ollama and LM Studio, you can add any number of servers. Run `BBA LocalLLM Bridge: Add Server`, pick a type, a name and the URL.
+
+- **llama.cpp**: run `llama-server -m model.gguf --jinja -c 32768` (default port 8080). `--jinja` turns on tool calling; recent builds enable it by default. The bridge reads the context size and the chat template's tool support from `/props`.
+- **OpenAI-compatible**: anything that serves `/v1/models` and `/v1/chat/completions`, such as vLLM, LocalAI, Jan or KoboldCpp. These servers do not report their context size, so set `contextLength` for the server if it is not 32768.
+
+The URL can be given with or without `/v1`. If a server needs an API key, use `BBA LocalLLM Bridge: Set Server API Key`; keys are kept in VS Code secret storage. Servers are stored in the `bbaLocalLlmBridge.servers` user setting, for example:
+
+```json
+"bbaLocalLlmBridge.servers": [
+  { "name": "llama.cpp", "type": "llama.cpp", "baseUrl": "http://127.0.0.1:8080" },
+  { "name": "vLLM", "type": "openai-compatible", "baseUrl": "http://127.0.0.1:8000/v1", "contextLength": 65536 }
+]
+```
+
+Optional per-server fields: `enabled`, `contextLength`, `models` (allowlist) and `toolCallingModels`.
+
+## Managing models
+
+`BBA LocalLLM Bridge: Manage Models` lists every model from every server in one place, grouped by server, with tool support, context size and vision. Servers that are not running show why. Untick a model to hide it from the chat model picker; tick it again to bring it back.
+
 ## Security
 
-- Server endpoints (`ollama.baseUrl`, `lmStudio.baseUrl`) can only be set in user settings, never by a workspace, so opening a project cannot redirect your prompts and code elsewhere.
+- Server endpoints (`ollama.baseUrl`, `lmStudio.baseUrl`, `servers`) can only be set in user settings, never by a workspace, so opening a project cannot redirect your prompts and code elsewhere.
 - Endpoints on this machine (`localhost`, `127.x`, `::1`) are used directly. Any other address, including a server on your local network, needs a one-time approval. Run `BBA LocalLLM Bridge: Reset Endpoint Approvals` to revoke them.
 - If your LM Studio server needs an API key, set it with `BBA LocalLLM Bridge: Set LM Studio API Key`. It is stored in VS Code secret storage, not in settings.
 
@@ -174,6 +199,10 @@ If needed, explicitly allowlist the model:
 - `BBA LocalLLM Bridge: Show Diagnostics`
 - `BBA LocalLLM Bridge: Set LM Studio API Key`
 - `BBA LocalLLM Bridge: Reset Endpoint Approvals`
+- `BBA LocalLLM Bridge: Manage Models`
+- `BBA LocalLLM Bridge: Add Server`
+- `BBA LocalLLM Bridge: Remove Server`
+- `BBA LocalLLM Bridge: Set Server API Key`
 
 ## Development
 
@@ -186,7 +215,7 @@ Useful commands:
 
 - `npm test` runs the unit tests (`src/test`, Node's built-in test runner)
 - `npm run check` compiles, lints and tests
-- `npm run e2e` launches VS Code with the extension and runs a real read → edit → run tool loop against a local model. Defaults to `ollama::qwen2.5:3b`; set `E2E_MODEL` (for example `ollama::qwen3-coder:30b` or `lmstudio::<model id>`) and `VSCODE_EXECUTABLE` to use an installed VS Code.
+- `npm run e2e` launches VS Code with the extension and runs a real read → edit → run tool loop against a local model. Defaults to `ollama::qwen2.5:3b`; set `E2E_MODEL` (for example `ollama::qwen3-coder:30b`, `lmstudio::<model id>`, or `server:<server id>::<model id>` together with `E2E_SERVERS`, a JSON list of servers) and `VSCODE_EXECUTABLE` to use an installed VS Code.
 - `npm run package`
 
 Releases are published by GitHub Actions with Marketplace Trusted Publishing (OIDC, no stored token) when a version tag such as `v0.1.2` is pushed for a commit on `main`. See [docs/RELEASING.md](docs/RELEASING.md).
