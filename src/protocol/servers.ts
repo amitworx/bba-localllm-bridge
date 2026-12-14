@@ -123,14 +123,16 @@ export function decodeModelKey(key: string): { source: string; modelId: string }
 
 export interface ListedModel extends ModelMetadata {
   id: string;
+  /** Context the server is running this model with (llama.cpp `meta.n_ctx`), when reported. */
+  runtimeContextLength: number | undefined;
 }
 
 interface OpenAiModelEntry {
   id?: unknown;
-  meta?: { n_ctx_train?: unknown };
+  meta?: { n_ctx_train?: unknown; n_ctx?: unknown };
 }
 
-/** OpenAI `/v1/models`, including llama.cpp's `meta.n_ctx_train`. */
+/** OpenAI `/v1/models`, including llama.cpp's `meta.n_ctx` and `meta.n_ctx_train`. */
 export function parseOpenAiModelList(response: unknown): ListedModel[] {
   const json = (response ?? {}) as { data?: OpenAiModelEntry[] };
   return (Array.isArray(json.data) ? json.data : [])
@@ -140,8 +142,15 @@ export function parseOpenAiModelList(response: unknown): ListedModel[] {
       id: entry.id,
       toolCalling: undefined,
       vision: false,
-      contextLength: positive(entry.meta?.n_ctx_train)
+      contextLength: positive(entry.meta?.n_ctx_train),
+      runtimeContextLength: positive(entry.meta?.n_ctx)
     }));
+}
+
+/** llama-server names models by their file path; show just the file name. */
+export function displayModelName(id: string): string {
+  const match = /([^/\\]+)\.gguf$/i.exec(id);
+  return match && /[/\\]/.test(id) ? match[1] : id;
 }
 
 interface LlamaCppProps {

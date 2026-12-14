@@ -84,4 +84,8 @@ Machine: Windows 11, NVIDIA RTX A2000 6 GB, LM Studio server with qwen3.5-9b loa
 - `npm run check`: all unit tests pass, including 11 new ones in `servers.test.ts` (profile validation, model id round-trip, `/v1/models` and llama.cpp `/props` parsing, context planning, visibility and Add/Remove Server edits).
 - `npm run e2e` through a **generic OpenAI-compatible** server entry pointed at LM Studio's `http://127.0.0.1:1234/v1` (`E2E_MODEL=server:generic::qwen3.5-9b`): pass. The model read both files, fixed `math.js`, ran `node test.js` and got PASS in 4 tool calls. The hostile workspace also set a `servers` entry pointing at 203.0.113.10; it was ignored.
 - `npm run e2e` on the built-in LM Studio provider (`lmstudio::qwen3.5-9b`): pass in 4 tool calls (regression check).
-- Not verified live: llama.cpp (`llama-server` is not installed on this machine), so the `/props` field names (`default_generation_settings.n_ctx`, `modalities.vision`, `chat_template_caps`) are tested against documented shapes only. Not verified: the Add Server, Manage Models and Set Server API Key dialogs, which need clicking through VS Code UI.
+- **llama.cpp**, `llama-server` build 13171 (winget `ggml.llamacpp`, Vulkan), Qwen3.5-9B Q4_K_M, `-c 32768 --jinja`:
+  - The real `/props` has `default_generation_settings.n_ctx` 32768, `modalities.vision` false and `chat_template_caps.supports_tool_calls` true, as parsed. `/v1/models` also reports `meta.n_ctx` (32768) and `meta.n_ctx_train` (262144); `meta.n_ctx` is now used per model.
+  - `npm run e2e` with `E2E_MODEL=server:llama::<gguf path>`: pass, twice (read, fix, run; 4 tool calls). The model reported 28672 input tokens (32768 minus the 4096 output reserve).
+  - llama-server names models by file path, so the picker now shows the file name (`Qwen3.5-9B-Q4_K_M`).
+- Not verified: the Add Server, Manage Models and Set Server API Key dialogs, which need clicking through VS Code UI; llama.cpp router mode with several models.

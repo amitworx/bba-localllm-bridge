@@ -5,7 +5,7 @@
 Provider expansion.
 
 - New `bbaLocalLlmBridge.servers` setting: add any number of llama.cpp (`llama-server`) and generic OpenAI-compatible servers (vLLM, LocalAI, Jan, KoboldCpp and others) next to Ollama and LM Studio. URLs work with or without `/v1`.
-- llama.cpp: context size, vision and the chat template's tool support are read from `/props`; the model's training context from `/v1/models` is the fallback.
+- llama.cpp: the running context (`/v1/models` `meta.n_ctx`, else `/props`), vision and the chat template's tool support are read from the server; models show their file name instead of the full path.
 - New commands: `Add Server`, `Remove Server` and `Set Server API Key`. Per-server API keys are kept in VS Code secret storage.
 - New `Manage Models` command: every model from every server in one list, with tool support, context and status, and a tick box to show or hide each model in the picker (`bbaLocalLlmBridge.hiddenModels`).
 - The servers setting follows the same rules as the other endpoints: user settings only, restricted in untrusted workspaces, and servers not on this machine need a one-time approval. Invalid entries are reported, not guessed at.

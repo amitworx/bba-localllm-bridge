@@ -9,7 +9,8 @@ import {
   planServerContext,
   nextHiddenModels,
   addServerEntry,
-  removeServerEntry
+  removeServerEntry,
+  displayModelName
 } from '../protocol/servers';
 
 test('profiles: a valid OpenAI-compatible and llama.cpp entry are parsed with defaults', () => {
@@ -96,8 +97,8 @@ test('OpenAI /v1/models: reads ids, llama.cpp training context, skips embedding 
     ]
   });
   assert.deepEqual(models, [
-    { id: 'unsloth/Qwen3-8B-GGUF', toolCalling: undefined, vision: false, contextLength: 40960 },
-    { id: 'mistral-small', toolCalling: undefined, vision: false, contextLength: undefined }
+    { id: 'unsloth/Qwen3-8B-GGUF', toolCalling: undefined, vision: false, contextLength: 40960, runtimeContextLength: undefined },
+    { id: 'mistral-small', toolCalling: undefined, vision: false, contextLength: undefined, runtimeContextLength: undefined }
   ]);
   assert.deepEqual(parseOpenAiModelList({}), []);
 });
@@ -155,4 +156,19 @@ test('removing a server drops only the entry with that id', () => {
     'junk'
   ];
   assert.deepEqual(removeServerEntry(list, 'one'), list.slice(1));
+});
+
+test('llama.cpp /v1/models: meta.n_ctx is the context the server is running with', () => {
+  const [model] = parseOpenAiModelList({
+    data: [{ id: 'D:/models/Qwen3.5-9B-Q4_K_M.gguf', meta: { n_ctx: 32768, n_ctx_train: 262144 } }]
+  });
+  assert.equal(model.runtimeContextLength, 32768);
+  assert.equal(model.contextLength, 262144);
+});
+
+test('display names: llama.cpp file paths become the file name, other ids are unchanged', () => {
+  assert.equal(displayModelName('D:/lm-studio-models/x/Qwen3.5-9B-Q4_K_M.gguf'), 'Qwen3.5-9B-Q4_K_M');
+  assert.equal(displayModelName('C:\\models\\phi-4.GGUF'), 'phi-4');
+  assert.equal(displayModelName('qwen/qwen3-8b'), 'qwen/qwen3-8b');
+  assert.equal(displayModelName('unsloth/Qwen3-8B-GGUF'), 'unsloth/Qwen3-8B-GGUF');
 });

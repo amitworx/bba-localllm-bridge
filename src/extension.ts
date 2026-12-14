@@ -24,7 +24,8 @@ import {
   serverKindLabel,
   nextHiddenModels,
   addServerEntry,
-  removeServerEntry
+  removeServerEntry,
+  displayModelName
 } from './protocol/servers';
 
 const PROVIDER_ID = 'bba-local-llm-bridge';
@@ -577,7 +578,7 @@ function modelKey(entry: { source: SourceKey; modelId: string }): string {
 function toChatInformation(entry: DiscoveredModel): vscode.LanguageModelChatInformation {
   return {
     id: modelKey(entry),
-    name: entry.modelId,
+    name: displayModelName(entry.modelId),
     family: guessFamily(entry.modelId),
     version: entry.version,
     maxInputTokens: entry.window.maxInputTokens,
@@ -680,7 +681,7 @@ async function discoverServerModels(
     .map((entry) => {
       const numCtx = planServerContext({
         configured: server.contextLength,
-        runtime: runtime?.contextLength,
+        runtime: entry.runtimeContextLength ?? runtime?.contextLength,
         trained: entry.contextLength
       });
       return {
