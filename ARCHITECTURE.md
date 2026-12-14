@@ -10,6 +10,7 @@ VS Code owns chat context, tool execution and approval. Agent mode runs the tool
 | `src/protocol/messages.ts` | Neutral transcript to wire format. OpenAI/LM Studio: string `arguments`, `tool_call_id` on results, one assistant message with text and calls. Ollama: object `arguments`, `tool_name` on results. |
 | `src/protocol/metadata.ts` | Parses Ollama `/api/show` and LM Studio `/api/v1/models` (falls back to `/api/v0/models`, `/v1/models`); decides tool advertisement and context window. |
 | `src/protocol/textToolCalls.ts` | Streaming fallback parser for tool calls written as text: `<tool_call>` JSON, Qwen3-Coder `<function=...>` XML, Mistral `[TOOL_CALLS]`, bare/fenced/wrapped JSON. Only offered tool names are converted; everything else stays text. |
+| `src/protocol/servers.ts` | Custom servers (`servers` setting): validates profiles, parses OpenAI `/v1/models` and llama.cpp `/props`, plans the reported context, encodes `source::model` ids, and edits the setting for Add/Remove Server and Manage Models. |
 | `src/protocol/diagnostics.ts` | Privacy-preserving request description and the opt-in diagnostic tool filter. |
 | `src/release/*` | Release gates for `.github/workflows/publish.yml`, driven by `cli.ts`. Not shipped in the VSIX. See docs/RELEASING.md. <br>• `releaseCheck.ts`: tag, version, changelog and VSIX allowlist. <br>• `releaseSource.ts`: first-parent source policy and version ordering. <br>• `publication.ts`: Marketplace publication state, fail-closed. <br>• `releasePlan.ts`: GitHub release recovery, with the Marketplace copy as the source of truth. <br>• `workflowScripts.ts`: extracts `run:` scripts for tests and ShellCheck. |
 | `src/backends/chat.ts` | HTTP clients for Ollama `/api/chat` (NDJSON) and OpenAI-compatible `/v1/chat/completions` (SSE). Always streams; assembles streamed tool-call deltas; surfaces in-stream errors. |
@@ -25,7 +26,7 @@ VS Code owns chat context, tool execution and approval. Agent mode runs the tool
 
 ## Tool advertisement
 
-Allowlist (if set) wins. Otherwise the server's report decides: Ollama `capabilities` contains `tools`; LM Studio `trained_for_tool_use`. LM Studio offers tools to every LLM through its default format, so "not trained" is treated as unknown. Unknown means advertised in `balanced` mode and not in `strict` mode; `all-chat-models` advertises every non-embedding model.
+Allowlist (if set) wins (per server for custom servers). Otherwise the server's report decides: Ollama `capabilities` contains `tools`; LM Studio `trained_for_tool_use`. llama.cpp: `chat_template_caps` from `/props` when exactly one model is served; generic OpenAI-compatible servers report nothing, so they are unknown. LM Studio offers tools to every LLM through its default format, so "not trained" is treated as unknown. Unknown means advertised in `balanced` mode and not in `strict` mode; `all-chat-models` advertises every non-embedding model.
 
 ## Tests
 

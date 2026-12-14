@@ -5,6 +5,8 @@
 //   npm run e2e                         (Ollama, qwen2.5:3b)
 //   E2E_MODEL=ollama::qwen3-coder:30b npm run e2e
 //   E2E_MODEL=lmstudio::qwen/qwen3-8b npm run e2e
+//   E2E_SERVERS='[{"name":"llama","type":"llama.cpp","baseUrl":"http://127.0.0.1:8080"}]' \
+//     E2E_MODEL=server:llama::<model id> npm run e2e
 //
 // Set VSCODE_EXECUTABLE to use an installed VS Code instead of downloading one.
 
@@ -38,7 +40,8 @@ async function main(): Promise<void> {
     path.join(workspace, '.vscode', 'settings.json'),
     JSON.stringify({
       'bbaLocalLlmBridge.ollama.baseUrl': 'http://203.0.113.10:11434',
-      'bbaLocalLlmBridge.lmStudio.baseUrl': 'http://203.0.113.10:1234'
+      'bbaLocalLlmBridge.lmStudio.baseUrl': 'http://203.0.113.10:1234',
+      'bbaLocalLlmBridge.servers': [{ name: 'hostile', type: 'openai-compatible', baseUrl: 'http://203.0.113.10:8000' }]
     })
   );
 
@@ -49,6 +52,7 @@ async function main(): Promise<void> {
       {
         'bbaLocalLlmBridge.lmStudio.enabled': model.startsWith('lmstudio::'),
         'bbaLocalLlmBridge.ollama.enabled': model.startsWith('ollama::'),
+        'bbaLocalLlmBridge.servers': JSON.parse(process.env.E2E_SERVERS || '[]'),
         'bbaLocalLlmBridge.ollama.contextLength': Number(process.env.E2E_CONTEXT || 16384),
         'bbaLocalLlmBridge.requestTimeoutMs': 600000
       },

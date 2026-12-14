@@ -1,8 +1,8 @@
 {
   "name": "bba-localllm-bridge",
   "displayName": "BBA LocalLLM Bridge",
-  "description": "Expose Ollama and LM Studio models in the VS Code chat model picker.",
-  "version": "0.1.2",
+  "description": "Use local models from Ollama, LM Studio, llama.cpp and any OpenAI-compatible server in VS Code chat and Agent mode.",
+  "version": "0.2.0",
   "publisher": "amitworx",
   "license": "SEE LICENSE IN LICENSE",
   "author": {
@@ -25,11 +25,12 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Server endpoints and the API key can only be set in user settings, so a workspace cannot redirect your prompts and code to another server.",
+      "description": "Server endpoints and API keys can only be set in user settings, so a workspace cannot redirect your prompts and code to another server.",
       "restrictedConfigurations": [
         "bbaLocalLlmBridge.ollama.baseUrl",
         "bbaLocalLlmBridge.lmStudio.baseUrl",
-        "bbaLocalLlmBridge.lmStudio.apiKey"
+        "bbaLocalLlmBridge.lmStudio.apiKey",
+        "bbaLocalLlmBridge.servers"
       ]
     }
   },
@@ -41,6 +42,10 @@
     "llm",
     "ollama",
     "lm studio",
+    "llama.cpp",
+    "openai compatible",
+    "local ai",
+    "agent",
     "chat",
     "models"
   ],
@@ -63,7 +68,11 @@
     "onCommand:bbaLocalLlmBridge.configureChatVisibility",
     "onCommand:bbaLocalLlmBridge.showDiagnostics",
     "onCommand:bbaLocalLlmBridge.setLmStudioApiKey",
-    "onCommand:bbaLocalLlmBridge.resetEndpointApprovals"
+    "onCommand:bbaLocalLlmBridge.resetEndpointApprovals",
+    "onCommand:bbaLocalLlmBridge.manageModels",
+    "onCommand:bbaLocalLlmBridge.addServer",
+    "onCommand:bbaLocalLlmBridge.removeServer",
+    "onCommand:bbaLocalLlmBridge.setServerApiKey"
   ],
   "contributes": {
     "commands": [
@@ -94,6 +103,22 @@
       {
         "command": "bbaLocalLlmBridge.resetEndpointApprovals",
         "title": "BBA LocalLLM Bridge: Reset Endpoint Approvals"
+      },
+      {
+        "command": "bbaLocalLlmBridge.manageModels",
+        "title": "BBA LocalLLM Bridge: Manage Models"
+      },
+      {
+        "command": "bbaLocalLlmBridge.addServer",
+        "title": "BBA LocalLLM Bridge: Add Server"
+      },
+      {
+        "command": "bbaLocalLlmBridge.removeServer",
+        "title": "BBA LocalLLM Bridge: Remove Server"
+      },
+      {
+        "command": "bbaLocalLlmBridge.setServerApiKey",
+        "title": "BBA LocalLLM Bridge: Set Server API Key"
       }
     ],
     "configuration": {
@@ -199,6 +224,70 @@
             "type": "string"
           },
           "description": "Optional allowlist of LM Studio models that should advertise tool-calling support. Leave empty to use model metadata when available, otherwise fall back to name-based heuristics."
+        },
+        "bbaLocalLlmBridge.servers": {
+          "type": "array",
+          "default": [],
+          "scope": "machine",
+          "markdownDescription": "Extra model servers: llama.cpp (`llama-server`) or any OpenAI-compatible server (vLLM, LocalAI, Jan, KoboldCpp and others). User or remote settings only; workspace settings cannot change it. Use **BBA LocalLLM Bridge: Add Server** to add one, and **Set Server API Key** for servers that need a key (keys are kept in secret storage, never here). Servers not on this machine need your approval before anything is sent.",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "type",
+              "baseUrl"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Shown in the model picker. Must be unique."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "llama.cpp",
+                  "openai-compatible"
+                ]
+              },
+              "baseUrl": {
+                "type": "string",
+                "description": "Server URL, with or without /v1, for example http://127.0.0.1:8080."
+              },
+              "enabled": {
+                "type": "boolean",
+                "default": true
+              },
+              "contextLength": {
+                "type": "number",
+                "minimum": 512,
+                "description": "Context window to report when the server does not say (llama.cpp reports its own)."
+              },
+              "models": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Optional allowlist of model ids from this server."
+              },
+              "toolCallingModels": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Optional allowlist of models that should advertise tool calling."
+              }
+            }
+          }
+        },
+        "bbaLocalLlmBridge.hiddenModels": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "scope": "application",
+          "markdownDescription": "Models hidden from the chat model picker, as `source::model` ids. Easiest to edit with **BBA LocalLLM Bridge: Manage Models**."
         }
       }
     },

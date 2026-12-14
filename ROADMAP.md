@@ -15,6 +15,6 @@
 | Version | Theme | Items | Status |
 | --- | --- | --- | --- |
 | 0.1.2 | Security and stability | Workspace Trust hardening; secure credential storage; settings identifier fix; cancellation regression tests; endpoint validation; cache invalidation on settings change | Done |
-| 0.2.0 | Provider expansion | Generic OpenAI-compatible endpoints; llama.cpp support; local and self-hosted provider profiles; improved model management | Planned |
+| 0.2.0 | Provider expansion | Generic OpenAI-compatible endpoints; llama.cpp support; local and self-hosted provider profiles; improved model management | Done (live llama.cpp check pending; see docs/VERIFICATION.md) |
 | 0.3.0 | Intelligence and usability | Multimodal models; better token estimation (model-aware instead of characters/4); context usage indicators; performance metrics; model-specific recommendations | Planned |
 | 1.0.0 | Stable release | Compatibility matrix; security audit; cross-platform verification; complete user docs; stable provider interfaces | Planned |
