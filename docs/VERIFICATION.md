@@ -105,3 +105,18 @@ Same machine. LM Studio with qwen3.5-9b at 32k; llama-server build 13171 with Qw
 - Agent loop regression (`npm run e2e`): llama.cpp (with mmproj) pass in 4 tool calls; LM Studio pass in 4 tool calls.
 - `npm run check`: all unit tests pass.
 - Not verified live: the status bar text and the recommendations in tooltips and Manage Models (VS Code UI; covered by unit tests of the text they show); Ollama usage and images.
+
+## 1.0.0 stable release (2026-12-15)
+
+Machine: Windows 11 Pro, RTX A2000 6 GB, VS Code 1.150.0, LM Studio 0.4.31, llama-server build 13171. Model: Qwen3.5-9B (Q4_K_M) at 32k context.
+
+- `npm run check`: all unit tests pass, including new suites for the provider adapters (`providers.test.ts`), the security fixes (`security.test.ts`: a real local redirect is refused and the target never receives the request; capped error bodies and stream lines; sensitive settings are `machine` scoped and restricted), and a full agent loop through each adapter against the fake servers (`fakeServer.test.ts`).
+- `npm run e2e:fake` (real VS Code, scripted fake servers, no model): agent loop on Ollama, LM Studio, OpenAI-compatible (tool calls written as text) and llama.cpp; images on Ollama and llama.cpp; VS Code's 42 built-in tools offered on LM Studio. All pass with no protocol violations, locally and in GitHub Actions on `ubuntu-latest`, `windows-latest` and `macos-latest` (VS Code 1.150.0), and on Ubuntu with VS Code 1.105.0, the oldest supported.
+- Live after the provider refactor, `npm run e2e`:
+  - LM Studio qwen3.5-9b: agent loop pass (4 tool calls); `E2E_TASK=vision` pass ("Red").
+  - llama.cpp with `--mmproj`: agent loop pass (4 tool calls); vision pass ("Red").
+- Live with VS Code's full built-in tool set, `E2E_TASK=fulltools`: 42 tools, 50,851 bytes of real tool definitions, offered next to the three task tools.
+  - llama.cpp (`--jinja`, 32k): pass in 4 tool calls, none to other tools. llama.cpp accepted every schema.
+  - LM Studio: pass in 4 tool calls, none to other tools.
+- The VSIX (31 files) passes `check-vsix`.
+- Not verified: Agent mode typed into the Chat panel by hand (the e2e drives the same provider through `vscode.lm` with the same tools, but not the Chat UI); Ollama live (no models on this machine); remote setups (SSH, WSL, containers).

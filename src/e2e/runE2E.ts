@@ -65,7 +65,12 @@ async function runOnce(run: Run): Promise<number> {
     version: process.env.VSCODE_EXECUTABLE ? undefined : process.env.E2E_VSCODE_VERSION,
     extensionDevelopmentPath: root,
     extensionTestsPath: path.join(__dirname, 'suite'),
-    launchArgs: [workspace, '--disable-extensions', '--user-data-dir', userData, '--skip-welcome'],
+    // fulltools keeps VS Code's built-in extensions (which register most of Agent
+    // mode's tools) but none of yours: an empty extensions folder.
+    launchArgs:
+      run.task === 'fulltools'
+        ? [workspace, '--extensions-dir', path.join(work, 'extensions'), '--user-data-dir', userData, '--skip-welcome']
+        : [workspace, '--disable-extensions', '--user-data-dir', userData, '--skip-welcome'],
     extensionTestsEnv: { E2E_MODEL: run.model, E2E_WORKSPACE: workspace, E2E_TASK: run.task }
   }).catch(() => 1);
 
@@ -92,7 +97,7 @@ function liveRun(): Run {
   };
 }
 
-/** Every server type, against scripted fake servers: agent loop on each, images on two. */
+/** Every server type, against scripted fake servers: agent loop on each, images on two, and VS Code's full built-in tool set on one. */
 function fakeRuns(servers: Record<string, FakeServer>): Run[] {
   const settings = {
     'bbaLocalLlmBridge.ollama.baseUrl': servers.ollama.url,
@@ -107,7 +112,8 @@ function fakeRuns(servers: Record<string, FakeServer>): Run[] {
   return [
     ...models.map((model) => ({ model, task: '', settings })),
     { model: models[0], task: 'vision', settings },
-    { model: models[3], task: 'vision', settings }
+    { model: models[3], task: 'vision', settings },
+    { model: models[1], task: 'fulltools', settings }
   ];
 }
 

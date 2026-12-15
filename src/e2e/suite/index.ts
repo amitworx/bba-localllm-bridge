@@ -58,6 +58,23 @@ export async function run(): Promise<void> {
       throw new Error(`Model ${modelId} not found`);
     }
 
+    // E2E_TASK=fulltools also offers every tool VS Code itself registers (dozens,
+    // with real schemas), as Agent mode does. Only the three task tools run here;
+    // any other call is answered with an error result and counted.
+    const ours = new Set(TOOLS.map((tool) => tool.name));
+    if (process.env.E2E_TASK === 'fulltools') {
+      await toolsSettled();
+    }
+    const extra: vscode.LanguageModelChatTool[] =
+      process.env.E2E_TASK === 'fulltools'
+        ? vscode.lm.tools
+            .filter((tool) => !ours.has(tool.name))
+            .map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema }))
+        : [];
+    const offered = [...TOOLS, ...extra];
+    log.push(`Tools offered: ${offered.length} (${JSON.stringify(offered).length} bytes of definitions)`);
+    let otherCalls = 0;
+
     const messages: vscode.LanguageModelChatMessage[] = [
       vscode.LanguageModelChatMessage.User(
         'You are a coding agent working in a workspace. Use the tools; do not just describe changes.\n' +
@@ -68,7 +85,7 @@ export async function run(): Promise<void> {
 
     let toolCallsMade = 0;
     for (let step = 1; step <= MAX_STEPS; step += 1) {
-      const response = await model.sendRequest(messages, { tools: TOOLS }, new vscode.CancellationTokenSource().token);
+      const response = await model.sendRequest(messages, { tools: offered }, new vscode.CancellationTokenSource().token);
       const assistantParts: Array<vscode.LanguageModelTextPart | vscode.LanguageModelToolCallPart> = [];
       const calls: vscode.LanguageModelToolCallPart[] = [];
       let text = '';
@@ -93,7 +110,12 @@ export async function run(): Promise<void> {
       const results: vscode.LanguageModelToolResultPart[] = [];
       for (const call of calls) {
         toolCallsMade += 1;
-        const output = executeTool(workspace, call.name, call.input as Record<string, unknown>);
+        if (!ours.has(call.name)) {
+          otherCalls += 1;
+        }
+        const output = ours.has(call.name)
+          ? executeTool(workspace, call.name, call.input as Record<string, unknown>)
+          : `Error: ${call.name} is not available in this test. Use read_file, write_file or run_in_terminal.`;
         log.push(`[step ${step}] call ${call.name} ${JSON.stringify(call.input).slice(0, 300)}\n  -> ${output.slice(0, 200)}`);
         results.push(new vscode.LanguageModelToolResultPart(call.callId, [new vscode.LanguageModelTextPart(output)]));
       }
@@ -102,7 +124,7 @@ export async function run(): Promise<void> {
     }
 
     const final = runCommand(workspace, 'node test.js');
-    log.push(`\nTool calls made: ${toolCallsMade}`);
+    log.push(`\nTool calls made: ${toolCallsMade} (${otherCalls} to other tools)`);
     log.push(`Final check (node test.js): ${final}`);
     write();
     if (!final.includes('PASS')) {
@@ -204,4 +226,15 @@ function solidPng(width: number, height: number, [r, g, b]: [number, number, num
     chunk('IDAT', zlib.deflateSync(raw)),
     chunk('IEND', Buffer.alloc(0))
   ]);
+}
+
+/** Built-in extensions register their tools as they activate: wait until the count stops changing. */
+async function toolsSettled(): Promise<void> {
+  let last = -1;
+  let stable = 0;
+  for (let waited = 0; waited < 30_000 && stable < 3; waited += 1000) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    stable = vscode.lm.tools.length === last ? stable + 1 : 0;
+    last = vscode.lm.tools.length;
+  }
 }

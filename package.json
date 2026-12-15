@@ -2,7 +2,7 @@
   "name": "bba-localllm-bridge",
   "displayName": "BBA LocalLLM Bridge",
   "description": "Use local models from Ollama, LM Studio, llama.cpp and any OpenAI-compatible server in VS Code chat and Agent mode.",
-  "version": "0.3.0",
+  "version": "1.0.0",
   "publisher": "amitworx",
   "license": "SEE LICENSE IN LICENSE",
   "author": {
@@ -158,7 +158,7 @@
             "type": "string"
           },
           "scope": "machine",
-          "markdownDescription": "Debugging only: send just these exact tool names (for example `read_file`) from the tools VS Code offers. Empty sends all tools. A filter that matches nothing fails the request instead of silently dropping tools. Clear it after testing."
+          "markdownDescription": "Debugging only: send just these exact tool names (for example `read_file`) from the tools VS Code offers. Empty sends all tools. A filter that matches nothing fails the request instead of silently dropping tools. Clear it after testing. User settings only."
         },
         "bbaLocalLlmBridge.ollama.enabled": {
           "type": "boolean",
@@ -191,7 +191,7 @@
           "items": {
             "type": "string"
           },
-          "description": "Optional allowlist of Ollama models that should advertise tool-calling support. Leave empty to use name-based heuristics."
+          "markdownDescription": "Optional allowlist of Ollama models that advertise tool calling. When set, only these do. Leave empty to use what Ollama reports for each model (`/api/show` capabilities)."
         },
         "bbaLocalLlmBridge.lmStudio.enabled": {
           "type": "boolean",

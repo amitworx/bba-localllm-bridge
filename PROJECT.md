@@ -2,7 +2,7 @@
 
 ## Goal
 
-A reliable VS Code language-model provider for local Ollama and LM Studio models that supports both chat (Ask) and agentic coding in Agent mode: reading and editing files, running commands and multi-step tool loops.
+A reliable VS Code language-model provider for local models (Ollama, LM Studio, llama.cpp and OpenAI-compatible servers) that supports both chat (Ask) and agentic coding in Agent mode: reading and editing files, running commands and multi-step tool loops.
 
 ## Scope
 
@@ -19,4 +19,4 @@ Discover models and their real capabilities, preserve Ask text and attached cont
 
 ## Status
 
-All acceptance items pass as of 2026-12-10 (version 0.1.x). See docs/VERIFICATION.md for evidence and ROADMAP.md for what is next.
+All acceptance items pass as of 2026-12-15 (version 1.0.0), on Ollama, LM Studio, llama.cpp and OpenAI-compatible servers. See docs/VERIFICATION.md and docs/COMPATIBILITY.md for evidence and ROADMAP.md for what is next.
