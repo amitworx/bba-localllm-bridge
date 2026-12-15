@@ -25,12 +25,13 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "Server endpoints and API keys can only be set in user settings, so a workspace cannot redirect your prompts and code to another server.",
+      "description": "Server endpoints, API keys and the diagnostic tool filter can only be set in user settings, so a workspace cannot redirect your prompts and code to another server or hide tools from the model.",
       "restrictedConfigurations": [
         "bbaLocalLlmBridge.ollama.baseUrl",
         "bbaLocalLlmBridge.lmStudio.baseUrl",
         "bbaLocalLlmBridge.lmStudio.apiKey",
-        "bbaLocalLlmBridge.servers"
+        "bbaLocalLlmBridge.servers",
+        "bbaLocalLlmBridge.diagnosticToolFilter"
       ]
     }
   },
@@ -58,7 +59,8 @@
     "check": "npm run compile && npm run lint && npm test",
     "test": "npm run compile && node --test \"out/test/**/*.test.js\"",
     "e2e": "npm run compile && node out/e2e/runE2E.js",
-    "package": "vsce package"
+    "package": "vsce package",
+    "e2e:fake": "npm run compile && node out/e2e/runE2E.js --fake"
   },
   "activationEvents": [
     "onStartupFinished",
@@ -155,7 +157,7 @@
           "items": {
             "type": "string"
           },
-          "scope": "window",
+          "scope": "machine",
           "markdownDescription": "Debugging only: send just these exact tool names (for example `read_file`) from the tools VS Code offers. Empty sends all tools. A filter that matches nothing fails the request instead of silently dropping tools. Clear it after testing."
         },
         "bbaLocalLlmBridge.ollama.enabled": {
