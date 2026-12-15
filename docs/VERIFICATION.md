@@ -119,4 +119,11 @@ Machine: Windows 11 Pro, RTX A2000 6 GB, VS Code 1.150.0, LM Studio 0.4.31, llam
   - llama.cpp (`--jinja`, 32k): pass in 4 tool calls, none to other tools. llama.cpp accepted every schema.
   - LM Studio: pass in 4 tool calls, none to other tools.
 - The VSIX (31 files) passes `check-vsix`.
-- Not verified: Agent mode typed into the Chat panel by hand (the e2e drives the same provider through `vscode.lm` with the same tools, but not the Chat UI); Ollama live (no models on this machine); remote setups (SSH, WSL, containers).
+- Ollama 0.40.22, models pulled for 1.0.0:
+  - qwen2.5:3b (16384 context): agent loop pass in 3 tool calls. A direct request through the Ollama adapter reported prompt and reply tokens and both durations (`prompt_eval_count`, `eval_count`, `*_duration`).
+  - qwen3.5:9b (32768 context; `/api/show` capabilities completion, vision, tools, thinking): agent loop pass (4 tool calls), `fulltools` with 42 tools pass (4 tool calls, none to other tools), vision pass ("Red").
+- More LM Studio models already on disk, 32768 context:
+  - gemma-4-e4b-it: agent loop pass (3 tool calls), vision pass.
+  - ministral-3-3b-instruct-2512: agent loop pass (3 tool calls), vision pass.
+  - glm-4.6v-flash: vision pass, agent loop **fail**. After the first tool result it streams the same `read_file` call over and over. Sending the same history straight to LM Studio's `/v1/chat/completions` (no extension involved, `max_tokens` 1500) reproduced it: about 500 tool-call deltas repeating `{"path":"math.js"}` until `finish_reason: length`. A model or chat-template problem, not the bridge.
+- Not verified: Agent mode typed into the Chat panel by hand (the e2e drives the same provider through `vscode.lm` with the same tools, but not the Chat UI); remote setups (SSH, WSL, containers).

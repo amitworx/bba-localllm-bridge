@@ -104,7 +104,10 @@ Small models (3B to 8B) handle simple read, edit and run loops but lose track on
 | Ollama | `qwen3-coder:30b` | Passes; clean native tool calls |
 | Ollama | `qwen2.5:3b` | Passes |
 | LM Studio | `qwen3-8b` | Passes; clean native tool calls |
+| Ollama | `qwen3.5:9b` | Passes, including images and with VS Code's 42 built-in tools offered |
 | LM Studio | `qwen3.5-9b` | Passes, including images |
+| LM Studio | `gemma-4-e4b-it`, `ministral-3-3b-instruct-2512` | Pass, including images |
+| LM Studio | `glm-4.6v-flash` | Fails in Agent mode: repeats the same tool call (a model or template problem); fine for images in Ask mode |
 | LM Studio | `qwen2.5-coder-7b-instruct` | Passes, but its tool-call format varies, so it sometimes skips a step |
 | llama.cpp | Qwen3.5-9B Q4_K_M (`--jinja`) | Passes, including images with `--mmproj` |
 
@@ -180,6 +183,10 @@ The server refused a request with tool definitions. The extension shows this ins
 ### The model forgets the task or ignores files in Agent mode
 
 The context window is probably too small and the prompt is being cut. Check the status bar: near or over 90% means the window is full. Raise `ollama.contextLength`, load the model with more context in LM Studio, or start `llama-server` with a larger `-c`.
+
+### The model repeats the same tool call or never finishes
+
+Some models loop on tool calls with some servers' templates (for example `glm-4.6v-flash` in LM Studio). Stop the request and use another model; [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) lists models that pass.
 
 ### Replies are very slow
 
