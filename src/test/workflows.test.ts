@@ -127,6 +127,10 @@ test('check.yml keeps the required "check" job and runs the fake-server e2e on L
   assert.deepEqual(checkJobs['cross-platform'].strategy?.matrix?.os, ['windows-latest', 'macos-latest']);
   assert.match(runs('cross-platform'), /npm run check/);
   assert.match(runs('cross-platform'), /npm run e2e:fake/);
+  // The oldest VS Code the manifest accepts must also pass.
+  const engine = (JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { engines: { vscode: string } }).engines.vscode.replace(/^\^/, '');
+  assert.match(checkText, new RegExp(`E2E_VSCODE_VERSION: '?${engine.replace(/\./g, '\\.')}'?`));
+  assert.match(runs('minimum-vscode'), /xvfb-run -a npm run e2e:fake/);
   for (const job of Object.values(checkJobs)) {
     for (const step of job.steps) {
       if (String(step.uses ?? '').startsWith('actions/checkout@')) {

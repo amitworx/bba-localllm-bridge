@@ -11,7 +11,8 @@
 //   npm run e2e:fake                    (no model needed: scripted fake servers
 //                                        for all four server types; runs in CI)
 //
-// Set VSCODE_EXECUTABLE to use an installed VS Code instead of downloading one.
+// Set VSCODE_EXECUTABLE to use an installed VS Code instead of downloading one,
+// or E2E_VSCODE_VERSION to download a specific release.
 
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -60,6 +61,8 @@ async function runOnce(run: Run): Promise<number> {
 
   const exitCode = await runTests({
     vscodeExecutablePath: process.env.VSCODE_EXECUTABLE,
+    // E2E_VSCODE_VERSION downloads that VS Code release (CI checks the oldest supported one).
+    version: process.env.VSCODE_EXECUTABLE ? undefined : process.env.E2E_VSCODE_VERSION,
     extensionDevelopmentPath: root,
     extensionTestsPath: path.join(__dirname, 'suite'),
     launchArgs: [workspace, '--disable-extensions', '--user-data-dir', userData, '--skip-welcome'],
