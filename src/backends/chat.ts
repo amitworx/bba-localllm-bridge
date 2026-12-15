@@ -42,6 +42,13 @@ export interface ChatSink {
   usage?(value: ChatUsage): void;
 }
 
+/** Longest server error text kept in an error message. */
+export const MAX_ERROR_BODY_CHARS = 2000;
+/** Longest single line (NDJSON chunk or SSE event) accepted from a stream. */
+export const MAX_LINE_CHARS = 16 * 1024 * 1024;
+/** Largest JSON document (model lists, metadata) accepted. */
+export const MAX_JSON_CHARS = 8 * 1024 * 1024;
+
 export class HttpError extends Error {
   readonly status: number;
   readonly responseText: string;
@@ -67,7 +74,7 @@ export class ToolRequestRejectedError extends Error {
   }
 }
 
-type FetchImpl = typeof fetch;
+export type FetchImpl = typeof fetch;
 
 export function toWireTools(tools: readonly ToolDefinition[]) {
   return tools.map((tool) => ({
@@ -270,9 +277,11 @@ async function openRequest(
 ): Promise<{ response: Response; guard: RequestGuard }> {
   const guard = new RequestGuard(url, timeoutMs, signal);
   try {
-    const response = await fetchImpl(url, { ...init, signal: guard.controller.signal });
+    // Redirects are refused: following one would send the prompt to a server the user never approved.
+    const response = await fetchImpl(url, { ...init, redirect: 'error', signal: guard.controller.signal });
     if (!response.ok) {
-      throw new HttpError(url, response.status, response.statusText, await response.text());
+      const body = await readCappedText(response, MAX_ERROR_BODY_CHARS);
+      throw new HttpError(url, response.status, response.statusText, body.truncated ? `${body.text}…` : body.text);
     }
     return { response, guard };
   } catch (error) {
@@ -291,7 +300,11 @@ export async function fetchJson<T>(
 ): Promise<T> {
   const { response, guard } = await openRequest(url, init, timeoutMs, signal, fetchImpl);
   try {
-    return (await response.json()) as T;
+    const body = await readCappedText(response, MAX_JSON_CHARS);
+    if (body.truncated) {
+      throw new Error(`${url} returned more than ${MAX_JSON_CHARS} characters; refusing to parse it.`);
+    }
+    return JSON.parse(body.text) as T;
   } catch (error) {
     throw guard.controller.signal.aborted ? guard.controller.signal.reason ?? error : error;
   } finally {
@@ -398,6 +411,27 @@ export function parseArguments(value: object | string | undefined): object {
   }
 }
 
+/** Reads at most `max` characters of a body, then stops reading. */
+async function readCappedText(response: Response, max: number): Promise<{ text: string; truncated: boolean }> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    return { text: '', truncated: false };
+  }
+  const decoder = new TextDecoder();
+  let text = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      return { text: text + decoder.decode(), truncated: false };
+    }
+    text += decoder.decode(value, { stream: true });
+    if (text.length > max) {
+      await reader.cancel().catch(() => undefined);
+      return { text: text.slice(0, max), truncated: true };
+    }
+  }
+}
+
 async function readSse(response: Response, guard: RequestGuard, onData: (data: string) => void): Promise<void> {
   await readLines(response, guard, (line) => {
     if (line.startsWith('data:')) {
@@ -446,6 +480,10 @@ async function readLinesUnguarded(response: Response, guard: RequestGuard, onLin
         onLine(line);
       }
       newline = buffer.indexOf('\n');
+    }
+    if (buffer.length > MAX_LINE_CHARS) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error(`The server sent a line too long to be a chat stream chunk (over ${MAX_LINE_CHARS} characters).`);
     }
   }
   const trailing = (buffer + decoder.decode()).trim();

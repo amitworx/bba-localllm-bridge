@@ -116,3 +116,26 @@ test('checkouts never persist credentials in the release workflow', () => {
     }
   }
 });
+
+test('check.yml keeps the required "check" job and runs the fake-server e2e on Linux, Windows and macOS', () => {
+  const checkJobs = check.jobs as Record<string, { 'runs-on': string; strategy?: { matrix?: { os?: string[] } }; steps: Array<{ run?: string; uses?: string; with?: Record<string, unknown> }> }>;
+  // The branch ruleset requires a status check named exactly "check".
+  assert.equal(checkJobs.check['runs-on'], 'ubuntu-latest');
+  const runs = (job: string) => checkJobs[job].steps.map((step) => step.run ?? '').join('\n');
+  assert.match(runs('check'), /npm run check/);
+  assert.match(runs('check'), /xvfb-run -a npm run e2e:fake/);
+  assert.deepEqual(checkJobs['cross-platform'].strategy?.matrix?.os, ['windows-latest', 'macos-latest']);
+  assert.match(runs('cross-platform'), /npm run check/);
+  assert.match(runs('cross-platform'), /npm run e2e:fake/);
+  // The oldest VS Code the manifest accepts must also pass.
+  const engine = (JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { engines: { vscode: string } }).engines.vscode.replace(/^\^/, '');
+  assert.match(checkText, new RegExp(`E2E_VSCODE_VERSION: '?${engine.replace(/\./g, '\\.')}'?`));
+  assert.match(runs('minimum-vscode'), /xvfb-run -a npm run e2e:fake/);
+  for (const job of Object.values(checkJobs)) {
+    for (const step of job.steps) {
+      if (String(step.uses ?? '').startsWith('actions/checkout@')) {
+        assert.equal(step.with?.['persist-credentials'], false);
+      }
+    }
+  }
+});

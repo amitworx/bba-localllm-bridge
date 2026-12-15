@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.0
+
+Stable release.
+
+- Security audit (docs/SECURITY_AUDIT.md): redirects are refused, so a server cannot forward your prompt to an address you did not approve; error replies, stream lines and model lists have size limits; `diagnosticToolFilter` is now user-only and restricted in untrusted workspaces. Dev dependency advisories fixed. New SECURITY.md with how to report a vulnerability.
+- Stable provider interface: every server type is an adapter with the same three operations (list models, plan context, chat). Model ids, setting names and the `servers` schema are unchanged and now stable.
+- Cross-platform verification: CI runs a real VS Code with the extension against scripted fake Ollama, LM Studio, llama.cpp and OpenAI-compatible servers on Linux, Windows and macOS, and on the oldest supported VS Code (1.105).
+- Verified live with VS Code's full built-in tool set (42 tools) offered next to the task tools, on Ollama, LM Studio and llama.cpp; more models tested (docs/COMPATIBILITY.md).
+- Compatibility matrix (docs/COMPATIBILITY.md) and rewritten user docs: setup for each server, settings and commands reference, troubleshooting, FAQ, privacy.
+
 ## 0.3.0
 
 Intelligence and usability.

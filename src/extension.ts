@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
-import { ChatRequest, ChatSink, ChatUsage, HttpError, fetchJson as fetchJsonGuarded, runOllamaChat, runOpenAiChat } from './backends/chat';
+import { ChatRequest, ChatSink, ChatUsage, HttpError } from './backends/chat';
+import { ProviderAdapter, ProviderModel, clearProviderCaches, providerFor } from './backends/providers';
 import { applyToolFilter, describeRequest } from './protocol/diagnostics';
 import { needsConsent, validateEndpoint } from './protocol/endpoints';
 import { NeutralMessage, NeutralPart } from './protocol/messages';
@@ -8,10 +9,6 @@ import { recommendationsFor } from './protocol/recommendations';
 import { MESSAGE_OVERHEAD_TOKENS, TokenCalibration, TokenPart, estimatePartTokens, estimateRequestTokens, estimateTextTokens } from './protocol/tokens';
 import {
   ChatModelVisibilityMode,
-  LmStudioModel,
-  ModelMetadata,
-  parseLmStudioModels,
-  parseOllamaShow,
   planContextWindow,
   resolveToolSupport
 } from './protocol/metadata';
@@ -19,10 +16,7 @@ import {
   ServerProfile,
   decodeModelKey,
   encodeModelKey,
-  parseLlamaCppProps,
-  parseOpenAiModelList,
   parseServerProfiles,
-  planServerContext,
   profileIdFor,
   serverKindLabel,
   nextHiddenModels,
@@ -80,14 +74,11 @@ interface ProviderConfig {
 }
 
 interface BackendConfig {
-  /** Wire protocol: Ollama's native API or the OpenAI-compatible one. */
-  api: 'ollama' | 'openai';
+  adapter: ProviderAdapter;
   source: SourceKey;
   modelId: string;
   baseUrl: string;
   apiKey?: string;
-  /** The server is known to accept stream_options.include_usage. */
-  includeUsage: boolean;
 }
 
 interface DiscoveredModel {
@@ -102,22 +93,6 @@ interface DiscoveredModel {
   window: { numCtx: number; maxInputTokens: number; maxOutputTokens: number };
   /** Context the model was trained for, when the server reports it. */
   trainedContext?: number;
-}
-
-interface FetchOptions {
-  method: string;
-  timeoutMs: number;
-  token: vscode.CancellationToken;
-  headers?: Record<string, string>;
-  body?: string;
-}
-
-interface OllamaTagResponse {
-  models?: Array<{
-    name: string;
-    modified_at?: string;
-    digest?: string;
-  }>;
 }
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -179,7 +154,7 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.D
   clearCache(): void {
     this.modelCache = undefined;
     this.cacheTime = 0;
-    ollamaShowCache.clear();
+    clearProviderCaches();
     this.changeEmitter.fire();
   }
 
@@ -255,12 +230,12 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.D
       messages: toNeutralMessages(messages),
       tools: tools.map((tool) => ({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema })),
       toolMode: options.toolMode === vscode.LanguageModelChatToolMode.Required ? 'required' : 'auto',
-      numCtx: backend.api === 'ollama' ? contextTokens ?? config.ollama.contextLength : undefined,
+      // Only Ollama uses it (as num_ctx); the other adapters drop it.
+      numCtx: contextTokens ?? config.ollama.contextLength,
       timeoutMs: config.requestTimeoutMs,
       signal: abort.signal
     };
 
-    request.includeUsage = backend.includeUsage;
     const requestId = ++diagnosticRequestId;
     const started = Date.now();
     let firstOutputAt: number | undefined;
@@ -301,11 +276,7 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.D
       }
     };
     try {
-      if (backend.api === 'ollama') {
-        await runOllamaChat(request, sink);
-      } else {
-        await runOpenAiChat(request, sink);
-      }
+      await backend.adapter.chat(request, sink);
       calibration.record(model.id, estimatedPromptTokens, usage?.promptTokens);
       const summary = summarizeRequest({
         started,
@@ -505,32 +476,13 @@ function serverFor(config: ProviderConfig, source: SourceKey): ServerProfile | u
 async function getBackendForModel(model: vscode.LanguageModelChatInformation): Promise<BackendConfig> {
   const config = getConfig();
   const { source, modelId } = decodeModelKey(model.id);
-
-  if (source === 'ollama') {
-    return { api: 'ollama', source, modelId, baseUrl: await endpointFor(ollamaEndpoint(config), true), includeUsage: false };
-  }
-  if (source === 'lmstudio') {
-    return {
-      api: 'openai',
-      source,
-      modelId,
-      baseUrl: await endpointFor(lmStudioEndpoint(config), true),
-      apiKey: await getLmStudioApiKey(),
-      includeUsage: true
-    };
-  }
-  const server = serverFor(config, source);
-  if (!server || !server.enabled) {
-    throw new Error(`The server for model "${modelId}" is no longer configured or is disabled. Pick another model.`);
-  }
+  const target = sourceSettings(config, source);
   return {
-    api: 'openai',
+    adapter: target.adapter,
     source,
     modelId,
-    baseUrl: await endpointFor(serverEndpoint(server), true),
-    apiKey: await getServerApiKey(server),
-    // llama-server supports include_usage; unknown servers might reject the field.
-    includeUsage: server.kind === 'llamacpp'
+    baseUrl: await endpointFor(target.endpoint, true),
+    apiKey: await target.apiKey()
   };
 }
 
@@ -700,33 +652,20 @@ async function discoverModels(
   token: vscode.CancellationToken,
   interactive: boolean
 ): Promise<{ discovered: DiscoveredModel[]; errors: string[]; statuses: SourceStatus[] }> {
-  const tasks: Array<{ source: SourceKey; label: string; url: string; run: Promise<DiscoveredModel[]> }> = [];
-  if (config.ollama.enabled) {
-    const target = ollamaEndpoint(config);
-    tasks.push({
-      source: 'ollama',
-      label: 'Ollama',
-      url: target.url,
-      run: endpointFor(target, interactive).then((baseUrl) => discoverOllamaModels(config, baseUrl, token))
-    });
-  }
-  if (config.lmStudio.enabled) {
-    const target = lmStudioEndpoint(config);
-    tasks.push({
-      source: 'lmstudio',
-      label: 'LM Studio',
-      url: target.url,
-      run: endpointFor(target, interactive).then((baseUrl) => discoverLmStudioModels(config, baseUrl, token))
-    });
-  }
-  for (const server of config.servers.filter((entry) => entry.enabled)) {
-    tasks.push({
-      source: `${SERVER_PREFIX}${server.id}`,
-      label: `${server.name} (${serverKindLabel(server.kind)})`,
-      url: server.baseUrl,
-      run: endpointFor(serverEndpoint(server), interactive).then((baseUrl) => discoverServerModels(config, server, baseUrl, token))
-    });
-  }
+  const sources: SourceKey[] = [
+    ...(config.ollama.enabled ? (['ollama'] as SourceKey[]) : []),
+    ...(config.lmStudio.enabled ? (['lmstudio'] as SourceKey[]) : []),
+    ...config.servers.filter((entry) => entry.enabled).map((entry): SourceKey => `${SERVER_PREFIX}${entry.id}`)
+  ];
+  const tasks = sources.map((source) => {
+    const target = sourceSettings(config, source);
+    return {
+      source,
+      label: target.label,
+      url: target.endpoint.url,
+      run: endpointFor(target.endpoint, interactive).then((baseUrl) => discoverSource(config, source, baseUrl, token))
+    };
+  });
   const results = await Promise.allSettled(tasks.map((task) => task.run));
   const discovered: DiscoveredModel[] = [];
   const errors: string[] = [];
@@ -746,170 +685,95 @@ async function discoverModels(
   return { discovered, errors, statuses };
 }
 
-async function discoverServerModels(
+/** Lists one source's models through its adapter and applies the user's filters and settings. */
+async function discoverSource(
   config: ProviderConfig,
-  server: ServerProfile,
+  source: SourceKey,
   baseUrl: string,
   token: vscode.CancellationToken
 ): Promise<DiscoveredModel[]> {
-  const apiKey = await getServerApiKey(server);
-  const headers: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
-  const listed = parseOpenAiModelList(
-    await fetchJson<unknown>(`${baseUrl}/v1/models`, { method: 'GET', headers, timeoutMs: config.requestTimeoutMs, token })
-  );
-  // llama-server reports the context it was started with and whether its chat
-  // template handles tools. Older builds or other servers may not have /props.
-  let props: ModelMetadata | undefined;
-  if (server.kind === 'llamacpp') {
-    props = await fetchJson<unknown>(`${baseUrl}/props`, { method: 'GET', headers, timeoutMs: config.requestTimeoutMs, token })
-      .then(parseLlamaCppProps)
-      .catch(() => undefined);
+  const target = sourceSettings(config, source);
+  const abort = new AbortController();
+  const subscription = token.onCancellationRequested(() => abort.abort());
+  let models: ProviderModel[];
+  try {
+    models = await target.adapter.listModels({ baseUrl, apiKey: await target.apiKey(), timeoutMs: config.requestTimeoutMs, signal: abort.signal });
+  } finally {
+    subscription.dispose();
   }
-  const allowed = new Set(server.models);
-  const source = `${SERVER_PREFIX}${server.id}`;
-  const sourceLabel = `${server.name} (${serverKindLabel(server.kind)})`;
-  // A single-model llama-server's /props describes that model; with several
-  // models (router mode) it does not, so it only applies when one is listed.
-  const runtime = listed.length === 1 ? props : undefined;
-  return listed
-    .filter((entry) => !allowed.size || allowed.has(entry.id))
-    .map((entry) => {
-      const numCtx = planServerContext({
-        configured: server.contextLength,
-        runtime: entry.runtimeContextLength ?? runtime?.contextLength,
-        trained: entry.contextLength
-      });
+  const allowed = new Set(target.models);
+  return models
+    .filter((model) => !allowed.size || allowed.has(model.id))
+    .map((model) => {
+      const numCtx = target.adapter.contextLength(model, target.contextLength);
       return {
         source,
-        sourceLabel,
-        origin: safeOrigin(server.baseUrl),
-        modelId: entry.id,
-        version: 'local',
-        toolSupport: resolveToolSupport({
-          modelId: entry.id,
-          allowlist: server.toolCallingModels,
-          metadata: runtime?.toolCalling,
-          visibilityMode: config.chatModelVisibility
-        }),
-        vision: runtime?.vision || entry.vision,
-        window: planContextWindow({ modelContextLength: numCtx, configured: numCtx }),
-        trainedContext: entry.contextLength
-      };
-    });
-}
-
-const ollamaShowCache = new Map<string, ModelMetadata>();
-
-async function discoverOllamaModels(config: ProviderConfig, baseUrl: string, token: vscode.CancellationToken): Promise<DiscoveredModel[]> {
-  const response = await fetchJson<OllamaTagResponse>(`${baseUrl}/api/tags`, {
-    method: 'GET',
-    timeoutMs: config.requestTimeoutMs,
-    token
-  });
-
-  const configured = new Set(config.ollama.models || []);
-  const models = (Array.isArray(response.models) ? response.models : []).filter(
-    (entry) => !configured.size || configured.has(entry.name)
-  );
-
-  return Promise.all(
-    models.map(async (entry) => {
-      const metadata = await getOllamaMetadata(baseUrl, entry.name, entry.digest, config, token);
-      return {
-        source: 'ollama',
-        sourceLabel: 'Ollama',
+        sourceLabel: target.label,
         origin: safeOrigin(baseUrl),
-        modelId: entry.name,
-        version: sanitizeVersion(entry.modified_at || entry.digest || 'local'),
+        modelId: model.id,
+        version: model.version,
         toolSupport: resolveToolSupport({
-          modelId: entry.name,
-          allowlist: config.ollama.toolCallingModels,
-          metadata: metadata.toolCalling,
+          modelId: model.id,
+          allowlist: target.toolCallingModels,
+          metadata: model.toolCalling,
           visibilityMode: config.chatModelVisibility
         }),
-        vision: metadata.vision,
-        window: planContextWindow({ modelContextLength: metadata.contextLength, configured: config.ollama.contextLength }),
-        trainedContext: metadata.contextLength
+        vision: model.vision,
+        window: planContextWindow({ modelContextLength: numCtx, configured: numCtx }),
+        trainedContext: model.trainedContext
       };
-    })
-  );
-}
-
-async function getOllamaMetadata(
-  baseUrl: string,
-  name: string,
-  digest: string | undefined,
-  config: ProviderConfig,
-  token: vscode.CancellationToken
-): Promise<ModelMetadata> {
-  const cacheKey = `${baseUrl}|${name}|${digest || ''}`;
-  const cached = ollamaShowCache.get(cacheKey);
-  if (cached) {
-    return cached;
-  }
-  try {
-    const show = await fetchJson<Parameters<typeof parseOllamaShow>[0]>(`${baseUrl}/api/show`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: name }),
-      timeoutMs: config.requestTimeoutMs,
-      token
     });
-    const metadata = parseOllamaShow(show);
-    ollamaShowCache.set(cacheKey, metadata);
-    return metadata;
-  } catch {
-    return { toolCalling: undefined, vision: false, contextLength: undefined };
-  }
 }
 
-async function discoverLmStudioModels(config: ProviderConfig, baseUrl: string, token: vscode.CancellationToken): Promise<DiscoveredModel[]> {
-  const headers = { Authorization: `Bearer ${await getLmStudioApiKey()}` };
-  let models: LmStudioModel[] | undefined;
-  let lastError: unknown;
-  // Prefer LM Studio's native REST API (tool support + context length), then fall back.
-  for (const path of ['/api/v1/models', '/api/v0/models', '/v1/models']) {
-    try {
-      const json = await fetchJson<Parameters<typeof parseLmStudioModels>[0]>(`${baseUrl}${path}`, {
-        method: 'GET',
-        headers,
-        timeoutMs: config.requestTimeoutMs,
-        token
-      });
-      if (Array.isArray(json.models) || Array.isArray(json.data)) {
-        models = parseLmStudioModels(json);
-        break;
-      }
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  if (!models) {
-    throw lastError instanceof Error ? lastError : new Error(`Could not list LM Studio models at ${baseUrl}`);
-  }
+interface SourceSettings {
+  adapter: ProviderAdapter;
+  label: string;
+  endpoint: EndpointSetting;
+  apiKey: () => Promise<string | undefined>;
+  /** Allowlist of model ids to show; empty shows all. */
+  models: string[];
+  toolCallingModels: string[];
+  /** The user's context setting for this source, if it has one. */
+  contextLength: number | undefined;
+}
 
-  const configured = new Set(config.lmStudio.models || []);
-  return models
-    .filter((entry) => !configured.size || configured.has(entry.id))
-    .map((entry) => ({
-      source: 'lmstudio',
-      sourceLabel: 'LM Studio',
-      origin: safeOrigin(baseUrl),
-      modelId: entry.id,
-      version: 'local',
-      toolSupport: resolveToolSupport({
-        modelId: entry.id,
-        allowlist: config.lmStudio.toolCallingModels,
-        metadata: entry.toolCalling,
-        visibilityMode: config.chatModelVisibility
-      }),
-      vision: entry.vision,
-      // LM Studio fixes the context window when it loads the model; we can only report it.
-      window: planContextWindow({
-        modelContextLength: entry.contextLength,
-        configured: entry.contextLength ?? DEFAULT_CONTEXT_LENGTH
-      })
-    }));
+/** Everything the user configured for one source, with the adapter that speaks to it. */
+function sourceSettings(config: ProviderConfig, source: SourceKey): SourceSettings {
+  if (source === 'ollama') {
+    return {
+      adapter: providerFor('ollama'),
+      label: 'Ollama',
+      endpoint: ollamaEndpoint(config),
+      apiKey: async () => undefined,
+      models: config.ollama.models,
+      toolCallingModels: config.ollama.toolCallingModels,
+      contextLength: config.ollama.contextLength
+    };
+  }
+  if (source === 'lmstudio') {
+    return {
+      adapter: providerFor('lmstudio'),
+      label: 'LM Studio',
+      endpoint: lmStudioEndpoint(config),
+      apiKey: getLmStudioApiKey,
+      models: config.lmStudio.models,
+      toolCallingModels: config.lmStudio.toolCallingModels,
+      contextLength: undefined
+    };
+  }
+  const server = serverFor(config, source);
+  if (!server || !server.enabled) {
+    throw new Error(`The server "${source.slice(SERVER_PREFIX.length)}" is no longer configured or is disabled. Pick another model.`);
+  }
+  return {
+    adapter: providerFor(server.kind),
+    label: `${server.name} (${serverKindLabel(server.kind)})`,
+    endpoint: serverEndpoint(server),
+    apiKey: () => getServerApiKey(server),
+    models: server.models,
+    toolCallingModels: server.toolCallingModels,
+    contextLength: server.contextLength
+  };
 }
 
 function toNeutralMessages(
@@ -1187,21 +1051,6 @@ async function setServerApiKey(provider: LocalLlmChatProvider, serverId?: string
   await vscode.window.showInformationMessage(value ? `API key for ${server.name} saved.` : `API key for ${server.name} removed.`);
 }
 
-async function fetchJson<T>(url: string, options: FetchOptions): Promise<T> {
-  const abort = new AbortController();
-  const subscription = options.token.onCancellationRequested(() => abort.abort());
-  try {
-    return await fetchJsonGuarded<T>(
-      url,
-      { method: options.method, headers: options.headers, body: options.body },
-      options.timeoutMs,
-      abort.signal
-    );
-  } finally {
-    subscription.dispose();
-  }
-}
-
 async function configureChatVisibility(provider: LocalLlmChatProvider): Promise<void> {
   const current = getConfig().chatModelVisibility;
   const picked = await vscode.window.showQuickPick(
@@ -1256,10 +1105,6 @@ function guessFamily(modelName: string): string {
     return 'gemma';
   }
   return 'local';
-}
-
-function sanitizeVersion(value: string | number): string {
-  return String(value).replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64) || 'local';
 }
 
 function safeOrigin(value: string): string {
