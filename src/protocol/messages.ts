@@ -5,7 +5,9 @@
 export type NeutralPart =
   | { kind: 'text'; text: string }
   | { kind: 'toolCall'; callId: string; name: string; input: object }
-  | { kind: 'toolResult'; callId: string; content: string };
+  | { kind: 'toolResult'; callId: string; content: string }
+  /** An image attached to a message; `data` is base64. */
+  | { kind: 'image'; mimeType: string; data: string };
 
 export interface NeutralMessage {
   role: 'system' | 'user' | 'assistant';
@@ -18,9 +20,13 @@ export interface OpenAiToolCall {
   function: { name: string; arguments: string };
 }
 
+export type OpenAiContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
 export interface OpenAiMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | null;
+  content: string | null | OpenAiContentPart[];
   tool_calls?: OpenAiToolCall[];
   tool_call_id?: string;
 }
@@ -37,19 +43,23 @@ export interface OllamaMessage {
   tool_calls?: OllamaToolCall[];
   tool_name?: string;
   tool_call_id?: string;
+  images?: string[];
 }
 
 interface SplitMessage {
   text: string;
+  images: Extract<NeutralPart, { kind: 'image' }>[];
   toolCalls: Extract<NeutralPart, { kind: 'toolCall' }>[];
   toolResults: Extract<NeutralPart, { kind: 'toolResult' }>[];
 }
 
 function split(message: NeutralMessage): SplitMessage {
-  const result: SplitMessage = { text: '', toolCalls: [], toolResults: [] };
+  const result: SplitMessage = { text: '', images: [], toolCalls: [], toolResults: [] };
   for (const part of message.parts) {
     if (part.kind === 'text') {
       result.text += part.text;
+    } else if (part.kind === 'image') {
+      result.images.push(part);
     } else if (part.kind === 'toolCall') {
       result.toolCalls.push(part);
     } else {
@@ -62,10 +72,21 @@ function split(message: NeutralMessage): SplitMessage {
 export function toOpenAiMessages(messages: readonly NeutralMessage[]): OpenAiMessage[] {
   const out: OpenAiMessage[] = [];
   for (const message of messages) {
-    const { text, toolCalls, toolResults } = split(message);
+    const { text, images, toolCalls, toolResults } = split(message);
 
     for (const result of toolResults) {
       out.push({ role: 'tool', tool_call_id: result.callId, content: result.content });
+    }
+
+    if (images.length && message.role !== 'assistant') {
+      out.push({
+        role: message.role,
+        content: [
+          ...(text ? [{ type: 'text' as const, text }] : []),
+          ...images.map((image) => ({ type: 'image_url' as const, image_url: { url: `data:${image.mimeType};base64,${image.data}` } }))
+        ]
+      });
+      continue;
     }
 
     if (message.role === 'assistant' && toolCalls.length) {
@@ -93,7 +114,7 @@ export function toOllamaMessages(messages: readonly NeutralMessage[]): OllamaMes
   const toolNames = new Map<string, string>();
 
   for (const message of messages) {
-    const { text, toolCalls, toolResults } = split(message);
+    const { text, images, toolCalls, toolResults } = split(message);
 
     for (const result of toolResults) {
       out.push({
@@ -117,6 +138,11 @@ export function toOllamaMessages(messages: readonly NeutralMessage[]): OllamaMes
           function: { name: call.name, arguments: call.input ?? {} }
         }))
       });
+      continue;
+    }
+
+    if (images.length) {
+      out.push({ role: message.role, content: text, images: images.map((image) => image.data) });
       continue;
     }
 

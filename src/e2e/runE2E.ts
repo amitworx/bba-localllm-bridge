@@ -66,7 +66,7 @@ async function main(): Promise<void> {
     extensionDevelopmentPath: root,
     extensionTestsPath: path.join(__dirname, 'suite'),
     launchArgs: [workspace, '--disable-extensions', '--user-data-dir', userData, '--skip-welcome'],
-    extensionTestsEnv: { E2E_MODEL: model, E2E_WORKSPACE: workspace }
+    extensionTestsEnv: { E2E_MODEL: model, E2E_WORKSPACE: workspace, E2E_TASK: process.env.E2E_TASK ?? '' }
   }).catch(() => 1);
 
   const transcript = path.join(workspace, 'e2e-transcript.txt');

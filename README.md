@@ -134,6 +134,18 @@ Optional per-server fields: `enabled`, `contextLength`, `models` (allowlist) and
 
 `BBA LocalLLM Bridge: Manage Models` lists every model from every server in one place, grouped by server, with tool support, context size and vision. Servers that are not running show why. Untick a model to hide it from the chat model picker; tick it again to bring it back.
 
+Each model also gets recommendations, shown there, in `Inspect Tool Support` and in the model's tooltip in the picker: a warning when the context is too small for Agent mode (under 16k), when no tool calling was detected, or when the model is very small, and notes for reasoning, coding and vision models.
+
+## Context usage and speed
+
+After each request the status bar shows the model, how much of the context window the prompt used and how fast the reply came, for example `qwen3.5-9b · 12.3k/32.8k ctx (38%) · 25 tok/s`. It turns yellow at 90%: start a new chat or load the model with a larger context. Hover for time to first output and totals; click to open the diagnostics log. Numbers come from the server where it reports them (Ollama, LM Studio, llama.cpp); a `~` marks an estimate. Turn it off with `bbaLocalLlmBridge.showStatusBar`.
+
+Token estimates are script-aware rather than characters/4, so non-English text and numbers are no longer undercounted, and they correct themselves per model from what the server reports.
+
+## Images
+
+Vision models accept images attached in chat. Vision is detected from the server: Ollama's `vision` capability, LM Studio's model list, llama.cpp started with `--mmproj`, or an OpenAI-compatible server that lists `image` input. Each image counts as about 768 tokens in the estimates.
+
 ## Security
 
 - Server endpoints (`ollama.baseUrl`, `lmStudio.baseUrl`, `servers`) can only be set in user settings, never by a workspace, so opening a project cannot redirect your prompts and code elsewhere.
@@ -204,6 +216,8 @@ If needed, explicitly allowlist the model:
 - `BBA LocalLLM Bridge: Remove Server`
 - `BBA LocalLLM Bridge: Set Server API Key`
 
+Click the status bar entry (last request) to open the diagnostics log.
+
 ## Development
 
 1. Run `npm install`
@@ -215,7 +229,7 @@ Useful commands:
 
 - `npm test` runs the unit tests (`src/test`, Node's built-in test runner)
 - `npm run check` compiles, lints and tests
-- `npm run e2e` launches VS Code with the extension and runs a real read → edit → run tool loop against a local model. Defaults to `ollama::qwen2.5:3b`; set `E2E_MODEL` (for example `ollama::qwen3-coder:30b`, `lmstudio::<model id>`, or `server:<server id>::<model id>` together with `E2E_SERVERS`, a JSON list of servers) and `VSCODE_EXECUTABLE` to use an installed VS Code.
+- `npm run e2e` launches VS Code with the extension and runs a real read → edit → run tool loop against a local model. Defaults to `ollama::qwen2.5:3b`; set `E2E_MODEL` (for example `ollama::qwen3-coder:30b`, `lmstudio::<model id>`, or `server:<server id>::<model id>` together with `E2E_SERVERS`, a JSON list of servers) and `VSCODE_EXECUTABLE` to use an installed VS Code. `E2E_TASK=vision` instead sends an image and checks a vision model describes it.
 - `npm run package`
 
 Releases are published by GitHub Actions with Marketplace Trusted Publishing (OIDC, no stored token) when a version tag such as `v0.1.2` is pushed for a commit on `main`. See [docs/RELEASING.md](docs/RELEASING.md).

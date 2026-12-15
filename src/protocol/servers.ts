@@ -130,6 +130,7 @@ export interface ListedModel extends ModelMetadata {
 interface OpenAiModelEntry {
   id?: unknown;
   meta?: { n_ctx_train?: unknown; n_ctx?: unknown };
+  architecture?: { input_modalities?: unknown };
 }
 
 /** OpenAI `/v1/models`, including llama.cpp's `meta.n_ctx` and `meta.n_ctx_train`. */
@@ -141,7 +142,7 @@ export function parseOpenAiModelList(response: unknown): ListedModel[] {
     .map((entry) => ({
       id: entry.id,
       toolCalling: undefined,
-      vision: false,
+      vision: Array.isArray(entry.architecture?.input_modalities) && entry.architecture.input_modalities.includes('image'),
       contextLength: positive(entry.meta?.n_ctx_train),
       runtimeContextLength: positive(entry.meta?.n_ctx)
     }));

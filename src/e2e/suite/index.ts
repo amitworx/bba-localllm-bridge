@@ -1,6 +1,7 @@
 import { execSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import * as zlib from 'node:zlib';
 import * as vscode from 'vscode';
 
 const MAX_STEPS = 10;
@@ -43,6 +44,10 @@ export async function run(): Promise<void> {
   const modelId = process.env.E2E_MODEL as string;
   const log: string[] = [];
   const write = () => fs.writeFileSync(path.join(workspace, 'e2e-transcript.txt'), log.join('\n'));
+
+  if (process.env.E2E_TASK === 'vision') {
+    return runVision(workspace, modelId, log, write);
+  }
 
   try {
     await vscode.extensions.getExtension('amitworx.bba-localllm-bridge')?.activate();
@@ -139,4 +144,64 @@ function runCommand(workspace: string, command: string): string {
     const failure = error as { status?: number; stdout?: string; stderr?: string };
     return `exit ${failure.status ?? 1}\n${failure.stdout ?? ''}${failure.stderr ?? ''}`;
   }
+}
+
+/** Sends a solid red PNG and checks the model names the colour (image input end to end). */
+async function runVision(workspace: string, modelId: string, log: string[], write: () => void): Promise<void> {
+  try {
+    await vscode.extensions.getExtension('amitworx.bba-localllm-bridge')?.activate();
+    const models = await vscode.lm.selectChatModels({ vendor: 'bba-local-llm-bridge' });
+    const model = models.find((m) => m.id === modelId);
+    if (!model) {
+      throw new Error(`Model ${modelId} not found`);
+    }
+    const message = vscode.LanguageModelChatMessage.User([
+      new vscode.LanguageModelTextPart('What colour fills this image? Answer with one word.'),
+      vscode.LanguageModelDataPart.image(solidPng(64, 64, [220, 20, 20]), 'image/png')
+    ]);
+    const response = await model.sendRequest([message], {}, new vscode.CancellationTokenSource().token);
+    let text = '';
+    for await (const part of response.stream) {
+      if (part instanceof vscode.LanguageModelTextPart) {
+        text += part.value;
+      }
+    }
+    log.push(`Vision reply: ${JSON.stringify(text.slice(-200))}`);
+    write();
+    if (!/red/i.test(text)) {
+      throw new Error('The model did not say the image is red');
+    }
+    log.push('Final check (vision): PASS');
+    write();
+  } catch (error) {
+    log.push(`ERROR: ${error instanceof Error ? error.stack || error.message : String(error)}`);
+    write();
+    throw error;
+  }
+}
+
+function solidPng(width: number, height: number, [r, g, b]: [number, number, number]): Uint8Array {
+  const row = Buffer.alloc(1 + width * 3);
+  for (let x = 0; x < width; x += 1) {
+    row.set([r, g, b], 1 + x * 3);
+  }
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  const chunk = (type: string, data: Buffer) => {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const body = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(zlib.crc32(body));
+    return Buffer.concat([length, body, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 2, 0, 0, 0], 8);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', header),
+    chunk('IDAT', zlib.deflateSync(raw)),
+    chunk('IEND', Buffer.alloc(0))
+  ]);
 }

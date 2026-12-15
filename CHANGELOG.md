@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+Intelligence and usability.
+
+- Better token estimates: counts are now script-aware instead of characters/4, checked against a real tokenizer (Qwen3.5). Chinese, Hindi and other non-Latin text was undercounted by about 1.7 times before, and numbers by over 3 times; English and code are now within a few percent. Estimates then correct themselves per model from the prompt sizes the server reports.
+- Context usage indicator: after each request the status bar shows the model, how much of its context window the prompt used, and the reply speed. It turns yellow at 90%. Click it to open the diagnostics log; turn it off with `bbaLocalLlmBridge.showStatusBar`.
+- Performance metrics: tokens per second and time to first output, from the server's own counts and timings where it reports them (Ollama, LM Studio, llama.cpp) and estimated otherwise. The diagnostics log records them too (counts and timings only).
+- Image input: vision models accept images attached in chat. Images are sent to Ollama, LM Studio, llama.cpp (with `--mmproj`) and OpenAI-compatible servers; vision is detected from the server.
+- Model recommendations: the model tooltip, `Manage Models` and `Inspect Tool Support` warn about a context too small for Agent mode, missing tool calling or very small models, and note reasoning, coding and vision models.
+
 ## 0.2.0
 
 Provider expansion.

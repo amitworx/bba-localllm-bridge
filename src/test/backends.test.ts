@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { ChatRequest, ChatSink, ToolRequestRejectedError, runOllamaChat, runOpenAiChat } from '../backends/chat';
+import { ChatRequest, ChatSink, ChatUsage, ToolRequestRejectedError, runOllamaChat, runOpenAiChat } from '../backends/chat';
 
 interface Recorded {
   url: string;
@@ -147,4 +147,51 @@ test('a 400 without tools is a plain HTTP error', async () => {
     assert.ok(!(error instanceof ToolRequestRejectedError));
     return true;
   });
+});
+
+function usageRecorder() {
+  const sink = recorder();
+  const usages: ChatUsage[] = [];
+  return { sink: { ...sink, usage: (value: ChatUsage) => usages.push(value) }, usages, base: sink };
+}
+
+test('Ollama: the final chunk reports prompt and output tokens and timings', async () => {
+  const calls: Recorded[] = [];
+  const body = [
+    { message: { content: 'ok' }, done: false },
+    { message: { content: '' }, done: true, prompt_eval_count: 1200, eval_count: 50, prompt_eval_duration: 1_000_000_000, eval_duration: 2_500_000_000 }
+  ]
+    .map((line) => JSON.stringify(line))
+    .join('\n');
+  const { sink, usages } = usageRecorder();
+  await runOllamaChat(request(), sink, fakeFetch([{ status: 200, body }], calls));
+  assert.deepEqual(usages, [{ promptTokens: 1200, completionTokens: 50, promptMs: 1000, generationMs: 2500 }]);
+});
+
+test('OpenAI: usage asked for only when includeUsage is set, and read from the usage chunk', async () => {
+  const calls: Recorded[] = [];
+  const body = sse(
+    { choices: [{ delta: { content: 'hi' } }] },
+    { choices: [], usage: { prompt_tokens: 900, completion_tokens: 12 } }
+  );
+  const { sink, usages, base } = usageRecorder();
+  await runOpenAiChat(request({ includeUsage: true }), sink, fakeFetch([{ status: 200, body }], calls));
+  assert.deepEqual(calls[0].body.stream_options, { include_usage: true });
+  assert.deepEqual(usages, [{ promptTokens: 900, completionTokens: 12, promptMs: undefined, generationMs: undefined }]);
+  assert.equal(base.texts.join(''), 'hi');
+
+  const plain: Recorded[] = [];
+  await runOpenAiChat(request(), recorder(), fakeFetch([{ status: 200, body: sse({ choices: [{ delta: { content: 'x' } }] }) }], plain));
+  assert.equal(plain[0].body.stream_options, undefined);
+});
+
+test('OpenAI: llama.cpp timings are read even without stream_options', async () => {
+  const calls: Recorded[] = [];
+  const body = sse(
+    { choices: [{ delta: { content: 'x' } }] },
+    { choices: [{ delta: {}, finish_reason: 'stop' }], timings: { prompt_n: 800, prompt_ms: 400.5, predicted_n: 20, predicted_ms: 1000 } }
+  );
+  const { sink, usages } = usageRecorder();
+  await runOpenAiChat(request(), sink, fakeFetch([{ status: 200, body }], calls));
+  assert.deepEqual(usages, [{ promptTokens: 800, completionTokens: 20, promptMs: 400.5, generationMs: 1000 }]);
 });

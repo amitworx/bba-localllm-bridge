@@ -89,3 +89,19 @@ Machine: Windows 11, NVIDIA RTX A2000 6 GB, LM Studio server with qwen3.5-9b loa
   - `npm run e2e` with `E2E_MODEL=server:llama::<gguf path>`: pass, twice (read, fix, run; 4 tool calls). The model reported 28672 input tokens (32768 minus the 4096 output reserve).
   - llama-server names models by file path, so the picker now shows the file name (`Qwen3.5-9B-Q4_K_M`).
 - Not verified: the Add Server, Manage Models and Set Server API Key dialogs, which need clicking through VS Code UI; llama.cpp router mode with several models.
+
+## 0.3.0 intelligence and usability (2026-12-15)
+
+Same machine. LM Studio with qwen3.5-9b at 32k; llama-server build 13171 with Qwen3.5-9B Q4_K_M.
+
+- Token estimates were checked against the real Qwen3.5 tokenizer (llama-server `/tokenize`). Measured counts are in `tokens.test.ts`; the estimate lands within -10% to +35% of each short sample. Characters/4 undercounted the Chinese and Hindi samples by about 1.7x and a line of numbers by 3.6x. On whole files the new estimate is within 6% (README 3082 vs 3095 real, extension.ts 10635 vs 10776, package.json 3147 vs 3352), where characters/4 was 2% to 10% under.
+- Server-reported usage, called through the built backend:
+  - LM Studio with `stream_options.include_usage`: prompt and completion tokens reported; without it, nothing.
+  - llama.cpp: tokens and prompt/generation times reported from `timings` with or without `include_usage`.
+  - Ollama: not run live (no models on this machine); parsed from `prompt_eval_count`, `eval_count` and durations per its API, covered by unit tests.
+- Image input, new `E2E_TASK=vision` e2e (sends a 64x64 solid red PNG through `vscode.lm` and checks the reply names the colour):
+  - llama.cpp started with `--mmproj mmproj-Qwen3.5-9B-BF16.gguf`: `/v1/models` lists `input_modalities` `["text","image","video"]`; reply "Red": pass.
+  - LM Studio qwen3.5-9b: reply "Red": pass.
+- Agent loop regression (`npm run e2e`): llama.cpp (with mmproj) pass in 4 tool calls; LM Studio pass in 4 tool calls.
+- `npm run check`: all unit tests pass.
+- Not verified live: the status bar text and the recommendations in tooltips and Manage Models (VS Code UI; covered by unit tests of the text they show); Ollama usage and images.

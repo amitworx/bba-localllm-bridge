@@ -22,11 +22,24 @@ export interface ChatRequest {
   numCtx?: number;
   timeoutMs: number;
   signal?: AbortSignal;
+  /** OpenAI-compatible only: ask for a final usage chunk (stream_options.include_usage). */
+  includeUsage?: boolean;
+}
+
+/** What the server reported about a finished request. Any field may be missing. */
+export interface ChatUsage {
+  promptTokens: number | undefined;
+  completionTokens: number | undefined;
+  /** Time the server spent reading the prompt. */
+  promptMs: number | undefined;
+  /** Time the server spent generating the reply. */
+  generationMs: number | undefined;
 }
 
 export interface ChatSink {
   text(value: string): void;
   toolCall(id: string, name: string, input: object): void;
+  usage?(value: ChatUsage): void;
 }
 
 export class HttpError extends Error {
@@ -88,6 +101,7 @@ function withTextToolCallFallback(request: ChatRequest, sink: ChatSink): ChatSin
   return {
     text: (value) => parser.push(value),
     toolCall: (id, name, input) => sink.toolCall(id, name, input),
+    usage: (value) => sink.usage?.(value),
     end: () => parser.end()
   };
 }
@@ -127,13 +141,15 @@ async function runOpenAiChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl:
       messages: toOpenAiMessages(request.messages),
       tools: usesTools ? toWireTools(request.tools) : undefined,
       tool_choice: usesTools ? request.toolMode : undefined,
-      stream: true
+      stream: true,
+      stream_options: request.includeUsage ? { include_usage: true } : undefined
     },
     request,
     fetchImpl
   );
 
   const calls = new OpenAiToolCallAccumulator();
+  let usage: ChatUsage | undefined;
   await readSse(response, guard, (data) => {
     if (data === '[DONE]') {
       return;
@@ -141,9 +157,14 @@ async function runOpenAiChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl:
     const json = JSON.parse(data) as {
       error?: { message?: string } | string;
       choices?: Array<{ delta?: { content?: string | null; tool_calls?: OpenAiToolDelta[] } }>;
+      usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
+      timings?: { prompt_n?: unknown; cache_n?: unknown; prompt_ms?: unknown; predicted_n?: unknown; predicted_ms?: unknown };
     };
     if (json.error) {
       throw new Error(`Server error: ${typeof json.error === 'string' ? json.error : json.error.message}`);
+    }
+    if (json.usage || json.timings) {
+      usage = mergeOpenAiUsage(usage, json.usage, json.timings);
     }
     const delta = json.choices?.[0]?.delta;
     if (delta?.content) {
@@ -152,6 +173,30 @@ async function runOpenAiChatRaw(request: ChatRequest, sink: ChatSink, fetchImpl:
     calls.add(delta?.tool_calls);
   });
   calls.flush(sink);
+  if (usage) {
+    sink.usage?.(usage);
+  }
+}
+
+function num(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/** OpenAI `usage` wins for token counts; llama.cpp `timings` adds durations (and counts when usage is absent). */
+function mergeOpenAiUsage(
+  previous: ChatUsage | undefined,
+  usage: { prompt_tokens?: unknown; completion_tokens?: unknown } | undefined,
+  timings: { prompt_n?: unknown; cache_n?: unknown; prompt_ms?: unknown; predicted_n?: unknown; predicted_ms?: unknown } | undefined
+): ChatUsage {
+  const promptN = num(timings?.prompt_n);
+  // llama.cpp counts only newly evaluated prompt tokens in prompt_n; cached ones are in cache_n.
+  const timedPrompt = promptN === undefined ? undefined : promptN + (num(timings?.cache_n) ?? 0);
+  return {
+    promptTokens: num(usage?.prompt_tokens) ?? previous?.promptTokens ?? timedPrompt,
+    completionTokens: num(usage?.completion_tokens) ?? previous?.completionTokens ?? num(timings?.predicted_n),
+    promptMs: num(timings?.prompt_ms) ?? previous?.promptMs,
+    generationMs: num(timings?.predicted_ms) ?? previous?.generationMs
+  };
 }
 
 async function postJson(
@@ -256,6 +301,11 @@ export async function fetchJson<T>(
 
 interface OllamaChunk {
   error?: string;
+  done?: boolean;
+  prompt_eval_count?: unknown;
+  eval_count?: unknown;
+  prompt_eval_duration?: unknown;
+  eval_duration?: unknown;
   message?: {
     content?: string;
     tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: object | string } }>;
@@ -271,6 +321,15 @@ function newCallId(prefix: string): string {
 function reportOllamaMessage(chunk: OllamaChunk, sink: ChatSink): void {
   if (chunk.error) {
     throw new Error(`Ollama error: ${chunk.error}`);
+  }
+  if (chunk.done && (chunk.prompt_eval_count !== undefined || chunk.eval_count !== undefined)) {
+    const nanos = (value: unknown) => (num(value) === undefined ? undefined : (value as number) / 1e6);
+    sink.usage?.({
+      promptTokens: num(chunk.prompt_eval_count),
+      completionTokens: num(chunk.eval_count),
+      promptMs: nanos(chunk.prompt_eval_duration),
+      generationMs: nanos(chunk.eval_duration)
+    });
   }
   const message = chunk.message;
   if (!message) {

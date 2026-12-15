@@ -172,3 +172,10 @@ test('display names: llama.cpp file paths become the file name, other ids are un
   assert.equal(displayModelName('qwen/qwen3-8b'), 'qwen/qwen3-8b');
   assert.equal(displayModelName('unsloth/Qwen3-8B-GGUF'), 'unsloth/Qwen3-8B-GGUF');
 });
+
+test('OpenAI /v1/models: image input modality marks a model as vision-capable', () => {
+  const [model] = parseOpenAiModelList({
+    data: [{ id: 'm.gguf', architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] } }]
+  });
+  assert.equal(model.vision, true);
+});
