@@ -2,7 +2,7 @@
   "name": "bba-localllm-bridge",
   "displayName": "BBA LocalLLM Bridge",
   "description": "Use local models from Ollama, LM Studio, llama.cpp and any OpenAI-compatible server in VS Code chat and Agent mode.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "amitworx",
   "license": "SEE LICENSE IN LICENSE",
   "author": {
@@ -288,6 +288,11 @@
           },
           "scope": "application",
           "markdownDescription": "Models hidden from the chat model picker, as `source::model` ids. Easiest to edit with **BBA LocalLLM Bridge: Manage Models**."
+        },
+        "bbaLocalLlmBridge.showStatusBar": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Show the last request in the status bar: context window use, reply speed and time to first output. Click it to open the diagnostics log."
         }
       }
     },

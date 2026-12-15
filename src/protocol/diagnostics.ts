@@ -3,6 +3,7 @@
 // contents, response text, argument values, endpoints or credentials.
 
 import type { NeutralMessage } from './messages';
+import { estimateRequestTokens } from './tokens';
 
 interface NamedTool {
   name: string;
@@ -55,7 +56,7 @@ export function describeRequest(options: {
 }): RequestDescription {
   const messageBytes = byteLength(JSON.stringify(options.messages));
   const toolSchemaBytes = options.tools.length ? byteLength(JSON.stringify(options.tools)) : 0;
-  const estimatedInputTokens = Math.ceil((messageBytes + toolSchemaBytes) / 4);
+  const estimatedInputTokens = estimateRequestTokens(options.messages, options.tools);
   return {
     provider: options.provider,
     modelId: options.modelId,

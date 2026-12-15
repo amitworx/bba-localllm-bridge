@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
+import { estimateRequestTokens } from '../protocol/tokens';
 import { applyToolFilter, describeRequest } from '../protocol/diagnostics';
 
 const tools = [
@@ -42,4 +43,18 @@ test('request description contains sizes and tool names but never prompt or file
   assert.ok(info.estimatedInputTokens > 0);
   assert.equal(info.estimateExceedsContext, false);
   assert.ok(!JSON.stringify(info).includes(secret));
+});
+
+test('the input estimate uses the token estimator, so an attached image is not counted by its base64 size', () => {
+  const info = describeRequest({
+    provider: 'ollama',
+    modelId: 'm',
+    messages: [{ role: 'user', parts: [{ kind: 'image', mimeType: 'image/png', data: 'A'.repeat(400_000) }] }],
+    offeredToolCount: 0,
+    tools: [],
+    toolMode: 'auto',
+    numCtx: 32768
+  });
+  assert.equal(info.estimatedInputTokens, estimateRequestTokens(info.messageCount ? [{ role: 'user', parts: [{ kind: 'image', mimeType: 'image/png', data: 'A' }] }] : [], []));
+  assert.equal(info.estimateExceedsContext, false);
 });

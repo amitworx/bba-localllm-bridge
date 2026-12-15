@@ -87,3 +87,36 @@ test('Ollama: tool calls keep object arguments and results carry tool_name', () 
     content: 'export const add = 1;'
   });
 });
+
+const withImage: NeutralMessage[] = [
+  {
+    role: 'user',
+    parts: [
+      { kind: 'text', text: 'What is in this picture?' },
+      { kind: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' }
+    ]
+  }
+];
+
+test('OpenAI: images become image_url parts with a data URL next to the text', () => {
+  assert.deepEqual(toOpenAiMessages(withImage), [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'What is in this picture?' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } }
+      ]
+    }
+  ]);
+});
+
+test('Ollama: images go in the message images list as plain base64', () => {
+  assert.deepEqual(toOllamaMessages(withImage), [
+    { role: 'user', content: 'What is in this picture?', images: ['iVBORw0KGgo='] }
+  ]);
+});
+
+test('messages without images keep plain string content', () => {
+  assert.equal(typeof toOpenAiMessages(toolLoop)[1].content, 'string');
+  assert.equal('images' in toOllamaMessages(toolLoop)[1], false);
+});

@@ -1,8 +1,11 @@
 import * as vscode from 'vscode';
-import { ChatRequest, ChatSink, HttpError, fetchJson as fetchJsonGuarded, runOllamaChat, runOpenAiChat } from './backends/chat';
+import { ChatRequest, ChatSink, ChatUsage, HttpError, fetchJson as fetchJsonGuarded, runOllamaChat, runOpenAiChat } from './backends/chat';
 import { applyToolFilter, describeRequest } from './protocol/diagnostics';
 import { needsConsent, validateEndpoint } from './protocol/endpoints';
 import { NeutralMessage, NeutralPart } from './protocol/messages';
+import { formatStatus, summarizeRequest } from './protocol/metrics';
+import { recommendationsFor } from './protocol/recommendations';
+import { MESSAGE_OVERHEAD_TOKENS, TokenCalibration, TokenPart, estimatePartTokens, estimateRequestTokens, estimateTextTokens } from './protocol/tokens';
 import {
   ChatModelVisibilityMode,
   LmStudioModel,
@@ -39,6 +42,8 @@ const APPROVED_ORIGINS_KEY = 'approvedEndpointOrigins';
 const LMSTUDIO_API_KEY_SECRET = 'bbaLocalLlmBridge.lmStudio.apiKey';
 const DEFAULT_LMSTUDIO_API_KEY = 'lm-studio';
 let diagnosticRequestId = 0;
+let statusItem: vscode.StatusBarItem | undefined;
+const calibration = new TokenCalibration();
 
 /** Writes one JSON line to the Diagnostics output channel. Callers must pass no prompt or file content. */
 function writeDiagnostic(entry: object): void {
@@ -71,6 +76,7 @@ interface ProviderConfig {
   servers: ServerProfile[];
   serverErrors: string[];
   hiddenModels: string[];
+  showStatusBar: boolean;
 }
 
 interface BackendConfig {
@@ -80,6 +86,8 @@ interface BackendConfig {
   modelId: string;
   baseUrl: string;
   apiKey?: string;
+  /** The server is known to accept stream_options.include_usage. */
+  includeUsage: boolean;
 }
 
 interface DiscoveredModel {
@@ -92,6 +100,8 @@ interface DiscoveredModel {
   toolSupport: { supported: boolean; reason: string };
   vision: boolean;
   window: { numCtx: number; maxInputTokens: number; maxOutputTokens: number };
+  /** Context the model was trained for, when the server reports it. */
+  trainedContext?: number;
 }
 
 interface FetchOptions {
@@ -114,6 +124,10 @@ export function activate(context: vscode.ExtensionContext): void {
   extensionContext = context;
   const provider = new LocalLlmChatProvider();
   diagnosticOutput = vscode.window.createOutputChannel('BBA LocalLLM Bridge Diagnostics');
+  statusItem = vscode.window.createStatusBarItem('bbaLocalLlmBridge.lastRequest', vscode.StatusBarAlignment.Right, 100);
+  statusItem.name = 'BBA LocalLLM Bridge: last request';
+  statusItem.command = 'bbaLocalLlmBridge.showDiagnostics';
+  context.subscriptions.push(statusItem);
   void migrateLmStudioApiKey(context);
 
   context.subscriptions.push(
@@ -246,9 +260,14 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.D
       signal: abort.signal
     };
 
+    request.includeUsage = backend.includeUsage;
     const requestId = ++diagnosticRequestId;
     const started = Date.now();
+    let firstOutputAt: number | undefined;
     let textChars = 0;
+    let outputTokens = 0;
+    let usage: ChatUsage | undefined;
+    const estimatedPromptTokens = estimateRequestTokens(request.messages, request.tools);
     const toolCallNames: string[] = [];
     writeDiagnostic({
       requestId,
@@ -266,12 +285,19 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.D
 
     const sink: ChatSink = {
       text: (value) => {
+        firstOutputAt ??= Date.now();
         textChars += value.length;
+        outputTokens += estimateTextTokens(value);
         progress.report(new vscode.LanguageModelTextPart(value));
       },
       toolCall: (id, name, input) => {
+        firstOutputAt ??= Date.now();
         toolCallNames.push(name);
+        outputTokens += estimatePartTokens({ kind: 'toolCall', name, input });
         progress.report(new vscode.LanguageModelToolCallPart(id, name, input));
+      },
+      usage: (value) => {
+        usage = value;
       }
     };
     try {
@@ -280,7 +306,31 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.D
       } else {
         await runOpenAiChat(request, sink);
       }
-      writeDiagnostic({ requestId, event: 'complete', durationMs: Date.now() - started, textChars, toolCallNames });
+      calibration.record(model.id, estimatedPromptTokens, usage?.promptTokens);
+      const summary = summarizeRequest({
+        started,
+        firstOutputAt,
+        finished: Date.now(),
+        usage,
+        estimatedPromptTokens,
+        estimatedOutputTokens: outputTokens,
+        contextTokens
+      });
+      showRequestStatus(displayModelName(backend.modelId), summary, config.showStatusBar);
+      writeDiagnostic({
+        requestId,
+        event: 'complete',
+        durationMs: summary.totalMs,
+        textChars,
+        toolCallNames,
+        estimatedPromptTokens,
+        promptTokens: summary.promptTokens,
+        completionTokens: summary.completionTokens,
+        tokenCountsFromServer: summary.fromServer,
+        timeToFirstOutputMs: summary.timeToFirstOutputMs,
+        tokensPerSecond: summary.tokensPerSecond,
+        contextUsedPercent: summary.contextUsedPercent
+      });
     } catch (error) {
       writeDiagnostic({
         requestId,
@@ -299,13 +349,16 @@ class LocalLlmChatProvider implements vscode.LanguageModelChatProvider, vscode.D
   }
 
   async provideTokenCount(
-    _model: vscode.LanguageModelChatInformation,
+    model: vscode.LanguageModelChatInformation,
     text: string | vscode.LanguageModelChatRequestMessage,
     _token: vscode.CancellationToken
   ): Promise<number> {
     void _token;
-    const serialized = typeof text === 'string' ? text : JSON.stringify(text);
-    return Math.max(1, Math.ceil(serialized.length / 4));
+    const estimate =
+      typeof text === 'string'
+        ? estimateTextTokens(text)
+        : MESSAGE_OVERHEAD_TOKENS + toTokenParts(text.content).reduce((sum, part) => sum + estimatePartTokens(part), 0);
+    return Math.max(1, Math.ceil(estimate * calibration.factor(model.id)));
   }
 }
 
@@ -433,7 +486,8 @@ function getConfig(): ProviderConfig {
       toolCallingModels: config.get<string[]>('lmStudio.toolCallingModels', [])
     },
     ...serverSettings(config.get<unknown>('servers', [])),
-    hiddenModels: config.get<string[]>('hiddenModels', [])
+    hiddenModels: config.get<string[]>('hiddenModels', []),
+    showStatusBar: config.get<boolean>('showStatusBar', true)
   };
 }
 
@@ -453,7 +507,7 @@ async function getBackendForModel(model: vscode.LanguageModelChatInformation): P
   const { source, modelId } = decodeModelKey(model.id);
 
   if (source === 'ollama') {
-    return { api: 'ollama', source, modelId, baseUrl: await endpointFor(ollamaEndpoint(config), true) };
+    return { api: 'ollama', source, modelId, baseUrl: await endpointFor(ollamaEndpoint(config), true), includeUsage: false };
   }
   if (source === 'lmstudio') {
     return {
@@ -461,7 +515,8 @@ async function getBackendForModel(model: vscode.LanguageModelChatInformation): P
       source,
       modelId,
       baseUrl: await endpointFor(lmStudioEndpoint(config), true),
-      apiKey: await getLmStudioApiKey()
+      apiKey: await getLmStudioApiKey(),
+      includeUsage: true
     };
   }
   const server = serverFor(config, source);
@@ -473,7 +528,9 @@ async function getBackendForModel(model: vscode.LanguageModelChatInformation): P
     source,
     modelId,
     baseUrl: await endpointFor(serverEndpoint(server), true),
-    apiKey: await getServerApiKey(server)
+    apiKey: await getServerApiKey(server),
+    // llama-server supports include_usage; unknown servers might reject the field.
+    includeUsage: server.kind === 'llamacpp'
   };
 }
 
@@ -563,6 +620,44 @@ async function setLmStudioApiKey(provider: LocalLlmChatProvider): Promise<void> 
   await vscode.window.showInformationMessage(value ? 'LM Studio API key saved.' : 'LM Studio API key removed.');
 }
 
+function showRequestStatus(modelName: string, summary: ReturnType<typeof summarizeRequest>, enabled: boolean): void {
+  if (!statusItem) {
+    return;
+  }
+  if (!enabled) {
+    statusItem.hide();
+    return;
+  }
+  const status = formatStatus(modelName, summary);
+  statusItem.text = status.text;
+  statusItem.tooltip = `${status.tooltip}\nClick to open the diagnostics log.`;
+  statusItem.backgroundColor = status.warning ? new vscode.ThemeColor('statusBarItem.warningBackground') : undefined;
+  statusItem.show();
+}
+
+/** Token-countable view of VS Code message parts. Images count as a fixed budget, never by byte size. */
+function toTokenParts(content: readonly unknown[]): TokenPart[] {
+  const parts: TokenPart[] = [];
+  for (const part of content) {
+    if (part instanceof vscode.LanguageModelTextPart) {
+      parts.push({ kind: 'text', text: part.value });
+    } else if (part instanceof vscode.LanguageModelToolCallPart) {
+      parts.push({ kind: 'toolCall', name: part.name, input: part.input });
+    } else if (part instanceof vscode.LanguageModelToolResultPart) {
+      parts.push(...toTokenParts(part.content));
+    } else if (part instanceof vscode.LanguageModelDataPart) {
+      parts.push(
+        part.mimeType.startsWith('image/')
+          ? { kind: 'image', byteLength: part.data.byteLength }
+          : { kind: 'text', text: part.mimeType.startsWith('text/') || part.mimeType.includes('json') ? new TextDecoder().decode(part.data) : '' }
+      );
+    } else if (typeof part === 'string') {
+      parts.push({ kind: 'text', text: part });
+    }
+  }
+  return parts;
+}
+
 function serverSecretKey(server: ServerProfile): string {
   return `bbaLocalLlmBridge.server.${server.id}.apiKey`;
 }
@@ -583,10 +678,10 @@ function toChatInformation(entry: DiscoveredModel): vscode.LanguageModelChatInfo
     version: entry.version,
     maxInputTokens: entry.window.maxInputTokens,
     maxOutputTokens: entry.window.maxOutputTokens,
-    tooltip: `${entry.sourceLabel} (${entry.origin}), context ${entry.window.numCtx} tokens`,
+    tooltip: [`${entry.sourceLabel} (${entry.origin}), context ${entry.window.numCtx} tokens`, ...adviceFor(entry)].join('\n'),
     detail: entry.sourceLabel,
     capabilities: {
-      imageInput: false,
+      imageInput: entry.vision,
       toolCalling: entry.toolSupport.supported
     }
   };
@@ -696,8 +791,9 @@ async function discoverServerModels(
           metadata: runtime?.toolCalling,
           visibilityMode: config.chatModelVisibility
         }),
-        vision: runtime?.vision ?? false,
-        window: planContextWindow({ modelContextLength: numCtx, configured: numCtx })
+        vision: runtime?.vision || entry.vision,
+        window: planContextWindow({ modelContextLength: numCtx, configured: numCtx }),
+        trainedContext: entry.contextLength
       };
     });
 }
@@ -732,7 +828,8 @@ async function discoverOllamaModels(config: ProviderConfig, baseUrl: string, tok
           visibilityMode: config.chatModelVisibility
         }),
         vision: metadata.vision,
-        window: planContextWindow({ modelContextLength: metadata.contextLength, configured: config.ollama.contextLength })
+        window: planContextWindow({ modelContextLength: metadata.contextLength, configured: config.ollama.contextLength }),
+        trainedContext: metadata.contextLength
       };
     })
   );
@@ -827,6 +924,10 @@ function toNeutralMessages(
         parts.push({ kind: 'toolCall', callId: part.callId, name: part.name, input: part.input });
       } else if (part instanceof vscode.LanguageModelToolResultPart) {
         parts.push({ kind: 'toolResult', callId: part.callId, content: toolResultToText(part.content) });
+      } else if (part instanceof vscode.LanguageModelDataPart && part.mimeType.startsWith('image/')) {
+        parts.push({ kind: 'image', mimeType: part.mimeType, data: Buffer.from(part.data).toString('base64') });
+      } else if (part instanceof vscode.LanguageModelDataPart && (part.mimeType.startsWith('text/') || part.mimeType.includes('json'))) {
+        parts.push({ kind: 'text', text: new TextDecoder().decode(part.data) });
       }
     }
     return { role: convertRole(message.role), parts };
@@ -886,6 +987,17 @@ async function discoverForCommand(provider: LocalLlmChatProvider): Promise<{ dis
   }
 }
 
+function adviceFor(item: DiscoveredModel): string[] {
+  const { warnings, notes } = recommendationsFor({
+    modelId: item.modelId,
+    numCtx: item.window.numCtx,
+    trainedContext: item.trainedContext,
+    toolCalling: item.toolSupport.supported,
+    vision: item.vision
+  });
+  return [...warnings.map((warning) => `⚠ ${warning}`), ...notes];
+}
+
 function describeModel(item: DiscoveredModel): string {
   return [
     item.toolSupport.supported ? 'tools' : 'no tools',
@@ -923,7 +1035,10 @@ async function inspectToolSupport(provider: LocalLlmChatProvider): Promise<void>
   }
 
   await vscode.window.showInformationMessage(
-    `${picked.item.modelId} (${picked.item.sourceLabel}) ${picked.item.toolSupport.supported ? 'supports' : 'does not advertise'} tool calling. ${picked.item.toolSupport.reason} Context window: ${picked.item.window.numCtx} tokens.`
+    [
+      `${picked.item.modelId} (${picked.item.sourceLabel}) ${picked.item.toolSupport.supported ? 'supports' : 'does not advertise'} tool calling. ${picked.item.toolSupport.reason} Context window: ${picked.item.window.numCtx} tokens.`,
+      ...adviceFor(picked.item)
+    ].join(' ')
   );
 }
 
@@ -940,7 +1055,13 @@ async function manageModels(provider: LocalLlmChatProvider): Promise<void> {
     items.push({ label: `${status.label} · ${status.origin} · ${state}`, kind: vscode.QuickPickItemKind.Separator });
     for (const item of discovered.filter((entry) => entry.source === status.source)) {
       const key = modelKey(item);
-      items.push({ label: item.modelId, description: describeModel(item), detail: item.toolSupport.reason, picked: !hidden.has(key), key });
+      items.push({
+        label: displayModelName(item.modelId),
+        description: describeModel(item),
+        detail: [item.toolSupport.reason, ...adviceFor(item)].join(' '),
+        picked: !hidden.has(key),
+        key
+      });
     }
   }
   if (!discovered.length) {
